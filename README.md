@@ -17,17 +17,34 @@
 | **等待目标状态** | 点开始时光标还在本程序上时提示"请点击输入框"，点到目标自动开打；等待中点演示框直接在演示框打字（点哪打哪） |
 | **速度精确控制** | 「打字设置」区输入框**直接键入每秒字符数**（1–500），或拖动滑条，两者双向同步；另有"模拟抖动"更像真人、"硬输入"不限速直灌 |
 | **吐字稳定性加固** | 每个字的按下+弹起合并为一次 `SendInput` 原子发出（不拆半截键）；硬输入微批次节流不灌爆慢程序 |
-| **换行方式选项** | Shift+回车（默认，聊天窗不发送）/ 真回车 |
+| **换行方式选项** | Shift+回车（默认，聊天窗不发送）/ 真回车——四种输入方式统一遵守 |
+| **深色/浅色主题** | 「选项」区一键切换深色/浅色外观（**默认浅色**），选择自动记忆，下次启动保持 |
 | **窗口置顶开关** | 默认开启，切页面仍浮在最上层 |
 | **开打前点击目标** | 可选（默认关），帮真实按键/粘贴方式落一次光标 |
 | **权限自检与警告** | 启动自检完整性级别（低完整性=被 Windows 降权、打不进任何程序，状态栏红字+日志说明）；开打时对比目标进程权限 |
 | **高 DPI 支持** | PerMonitorV2 感知清单 + 按真实 DPI 缩放，125%/150% 屏不发虚 |
 | **诊断日志** | `%LOCALAPPDATA%\TyperSimulator\typer_debug.log`：版本/完整性/DPI/每次开打的模式/目标句柄标题/按键发送成败数 |
 | **发送成败计数** | SendInput/消息发送返回值检测（曾"假成功"——API 说成功但字没到，现在失败会计数、状态栏可见） |
-| **自检与测试** | `--selftest` 编码/引擎自测、`--e2e` 六场景真实窗口端到端、tests/ 全套自动测试 |
+| **自检与测试** | `--selftest` 编码/引擎自测、`--e2e` 六场景真实窗口端到端 |
 | **支持文件读取** | .txt/.c/.h/.cpp/.cc/.cxx/.hpp/.py/.docx，编码自动识别 UTF-8/UTF-16/GBK |
+| **卡片式界面** | 深色/浅色双主题可切换，篝火橙强调色，卡片分区布局（借鉴 Campfire 设计语言）；底部控制条与状态栏一目了然 |
+| **体积小巧** | 单文件 exe 仅 8.07MB（比旧版 11.38MB 小 29%），Win10/11 x64 免装任何运行库 |
 
-`build/`、`dist/`、`.pydeps/`、`*.exe` 均被 `.gitignore` 排除——git 里只放源码和文档，exe 发版传 GitHub Releases 即可。
+## 目录结构
+
+```
+typing_simulator/
+├── app/                          # 应用本体：源码 + 成品
+│   ├── TyperSimulator.py         # 源码（单文件，纯标准库，无第三方依赖）
+│   └── 打字模拟器.exe            # 编译好的独立可执行（分发只需这一个文件）
+├── dpi.manifest                  # PerMonitorV2 DPI 感知清单（打包时嵌入 exe）
+├── build.spec                    # 打包脚本（瘦身版：剔除运行时用不到的重模块、裁 Tcl 时区/本地化数据）
+├── README.md                     # 本文档：当前功能与使用
+├── CHANGELOG.md                  # 更新日志：相比最初版本（2026-10-25）的全部变化
+└── .gitignore
+```
+
+`build/`、`dist/`、`.pydeps/`、`*.exe` 均被 `.gitignore` 排除——git 里只放程序源码、文档和构建脚本（`build.spec` + `dpi.manifest`），exe 发版传 GitHub Releases 即可。
 
 ## 运行
 
@@ -102,18 +119,16 @@ ASCII 是 UTF-8 的子集，天然支持。旧版 `.doc` 不支持，程序会�
 # 源码自测 / 端到端（在 typing_simulator/ 目录下执行）
 python -X utf8 app/TyperSimulator.py --selftest
 python -X utf8 app/TyperSimulator.py --e2e
-python -X utf8 tests/_gui_flow_test.py     # GUI 全流程自动测试
 
-# 重新打包（需要 pip install pyinstaller）
-python -m PyInstaller --onefile --windowed --manifest tests/dpi.manifest --name TyperSimulator app/TyperSimulator.py
+# 重新打包（需要 pip install pyinstaller；打包配置在 build.spec）
+python -m PyInstaller --noconfirm build.spec
 cp dist/TyperSimulator.exe app/打字模拟器.exe
-
-# 受限环境（不能起子进程/临时目录受限）下用包装器跑 PyInstaller：
-PYTHONPATH=.pydeps python tests/_run_tool.py PyInstaller --onefile --windowed --manifest tests/dpi.manifest --name TyperSimulator app/TyperSimulator.py
 
 # 如需签名（证书在当前用户证书库）：
 powershell -Command "$c = Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert | Where-Object {$_.Subject -eq 'CN=你的证书名'}; Set-AuthenticodeSignature .\app\打字模拟器.exe -Certificate $c"
 ```
+
+打包配置 `build.spec` 负责**体积瘦身**：PyInstaller 的静态分析不放过 try 守卫和函数级 import，会把 `random/tempfile/hashlib/ssl` 这类死链连带 libcrypto-3.dll（1.77MB）、libssl-3.dll 一起拖进包，而这些在本程序运行时从不执行；`build.spec` 用 `excludes` 剔除这类模块链、再裁掉 Tcl 的时区（tzdata）与本地化（msgs）数据，exe 从 **11.38MB 降到 8.07MB（−29%）**，功能不变。想查某个模块为什么被打进包，看 `build/build/xref-build.html`。
 
 ## 注意事项
 

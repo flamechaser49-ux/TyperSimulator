@@ -6,12 +6,13 @@
 
 功能：
 - 内容来源：选文件（txt/cpp/c/py/docx，编码自动识别），或直接在内容框粘贴/编辑
+- 四种输入方式：消息直投（默认，免焦点）/ 逐字模拟 / 真实按键（英文布局）/ 粘贴
 - 速度每秒 1~500 字符（自动提升系统计时精度）；“模拟抖动”更像真人；
   “硬输入”不限速直灌
 - 全局热键：F6 = 开始/暂停/继续，Esc = 停止
-- 外部窗口模式（打到光标点击处）/ 内置演示框模式
+- 外部窗口模式（打到光标点击处）/ 内置演示框模式；深色/浅色主题（默认浅色）
 
-运行：python TyperSimulator.py   （或双击“启动打字模拟器.bat”）
+运行：python TyperSimulator.py
 自测：python -X utf8 TyperSimulator.py --selftest
 """
 
@@ -21,16 +22,53 @@ import ctypes
 import ctypes.wintypes as wt
 import os
 import queue
-import random
-import shutil
 import sys
-import tempfile
 import threading
 import time
 import tkinter as tk
 import xml.etree.ElementTree as ET
 import zipfile
 from tkinter import ttk, filedialog, messagebox
+
+
+# ============================================================
+# 零依赖小工具（替代 random / tempfile / shutil）
+# 这三个模块会把 hashlib→libcrypto、bz2/lzma 等一整条链拖进打包产物，
+# exe 白白大好几 MB；这里用等价的几行代码顶掉，功能不变。
+# ============================================================
+
+def _rand_uniform(a: float, b: float) -> float:
+    """[a, b) 均匀随机小数（打字抖动用；os.urandom 实现，零额外依赖）。"""
+    n = int.from_bytes(os.urandom(2), 'big')
+    return a + (b - a) * (n / 65536)
+
+
+def _tmp_dir() -> str:
+    """临时目录（等价 tempfile.gettempdir()，不引入 tempfile 模块）。"""
+    for key in ('TMPDIR', 'TEMP', 'TMP'):
+        v = os.environ.get(key)
+        if v:
+            return v
+    return os.path.expanduser('~') or os.getcwd()
+
+
+def _rmtree(path: str) -> None:
+    """递归删除目录，出错不抛（等价 shutil.rmtree(ignore_errors=True)）。"""
+    try:
+        for root, dirs, files in os.walk(path, topdown=False):
+            for name in files:
+                try:
+                    os.remove(os.path.join(root, name))
+                except OSError:
+                    pass
+            for name in dirs:
+                try:
+                    os.rmdir(os.path.join(root, name))
+                except OSError:
+                    pass
+        os.rmdir(path)
+    except OSError:
+        pass
 
 
 # ============================================================
@@ -217,6 +255,13 @@ def _send_many(events) -> bool:
             _log(f'!!! SendInput 被拒绝（一组 {n} 个事件）'
                  f'WinErr={err}（共 {_send_fail_total} 次）')
     return ok
+
+
+def _vk_ev(vk: int, up: bool) -> KEYBDINPUT:
+    """虚拟键事件构造器（与 _scan_ev 对偶，供 _send_many 组合按键组合）。"""
+    return KEYBDINPUT(wVk=vk, wScan=0,
+                      dwFlags=KEYEVENTF_KEYUP if up else 0,
+                      time=0, dwExtraInfo=0)
 
 
 def _press_vk(vk: int) -> bool:
@@ -480,7 +525,7 @@ def _focus_ctrl(hwnd) -> tuple:
         return 0, 0, 0
 
 
-APP_BUILD = '2026-10-27-7'
+APP_BUILD = '2026-11-09-3'
 
 _LOG_PATH: str | None = None
 
@@ -493,13 +538,13 @@ def _log(msg: str) -> None:
             bases = []
             try:
                 base = os.path.join(
-                    os.environ.get('LOCALAPPDATA') or tempfile.gettempdir(),
+                    os.environ.get('LOCALAPPDATA') or _tmp_dir(),
                     'TyperSimulator')
                 os.makedirs(base, exist_ok=True)
                 bases.append(base)
             except Exception:
                 pass
-            bases += [tempfile.gettempdir()]
+            bases += [_tmp_dir()]
             for base in bases:
                 p = os.path.join(base, 'typer_debug.log')
                 try:
@@ -700,9 +745,11 @@ class OsKeySink:
 
     REFOCUS_MIN_GAP = 0.25  # 秒：夺回焦点的最小间隔，避免每个字符都折腾窗口
 
-    def __init__(self, target: int = 0, compat: bool = False):
+    def __init__(self, target: int = 0, compat: bool = False,
+                 nl_shift: bool = True):
         self.target = int(target or 0)
         self.compat = bool(compat)  # 兼容模式：真实按键（扫描码）输入
+        self.nl_shift = bool(nl_shift)  # 换行用 Shift+回车（聊天窗不发送）
         self._last_refocus = 0.0
         self._hkl_prev = None  # 原键盘布局（真实按键前临时切 en-US）
         self.failed = 0  # 系统拒绝的按键数（诊断用）
@@ -732,7 +779,13 @@ class OsKeySink:
             return
         self._ensure_layout()
         if ch == '\n':
-            ok = _press_vk_scan(VK_RETURN) if self.compat else _press_vk(VK_RETURN)
+            if self.nl_shift:
+                ev = _scan_ev if self.compat else _vk_ev
+                ok = _send_many([ev(VK_SHIFT, False), ev(VK_RETURN, False),
+                                 ev(VK_RETURN, True), ev(VK_SHIFT, True)])
+            else:
+                ok = (_press_vk_scan(VK_RETURN) if self.compat
+                      else _press_vk(VK_RETURN))
         elif ch == '\t':
             ok = _press_vk_scan(VK_TAB) if self.compat else _press_vk(VK_TAB)
         else:
@@ -1076,7 +1129,7 @@ class TypingEngine:
                         burst = 0
                         time.sleep(self.INSTANT_YIELD)
                     continue
-                d = base * (1.0 + random.uniform(-jitter, jitter)) if jitter > 0 else base
+                d = base * (1.0 + _rand_uniform(-jitter, jitter)) if jitter > 0 else base
                 d = max(d, 0.0)
                 if d <= 0:
                     continue
@@ -1142,6 +1195,118 @@ FILETYPES = [
 ]
 
 
+# ============================================================
+# 界面主题（卡片式布局 + 篝火橙强调色；深色 / 浅色两套可切换）
+# ============================================================
+
+THEMES = {
+    'dark': dict(
+        bg='#1E2026', card='#272A31', card_bd='#343842', input='#1A1C22',
+        text='#E8EAED', muted='#9AA0AA', accent='#E8863C', accent_h='#F29B54',
+        hover='#3D424C'),
+    'light': dict(
+        bg='#F4F5F7', card='#FFFFFF', card_bd='#DDE1E6', input='#F7F8FA',
+        text='#22252B', muted='#6B7280', accent='#E8863C', accent_h='#F29B54',
+        hover='#E8EBEF'),
+}
+THEME_DEFAULT = 'light'
+
+FONT_UI = ('Microsoft YaHei UI', 10)
+FONT_TITLE = ('Microsoft YaHei UI', 13, 'bold')
+FONT_CARD = ('Microsoft YaHei UI', 11, 'bold')
+FONT_SMALL = ('Microsoft YaHei UI', 9)
+FONT_MONO = ('Consolas', 10)
+
+
+def _use_theme(name: str) -> dict:
+    """应用配色方案：改写模块级颜色常量与 TEXT_OPTS，返回新配色。
+
+    控件树的换色由 _retheme_walk 完成（tk 控件直接着色的选项），
+    ttk 控件由 App._apply_theme 的样式表负责。
+    """
+    global C_BG, C_CARD, C_CARD_BD, C_INPUT, C_TEXT, C_MUTED
+    global C_ACCENT, C_ACCENT_H, C_HOVER, TEXT_OPTS
+    t = THEMES.get(name) or THEMES[THEME_DEFAULT]
+    C_BG, C_CARD, C_CARD_BD = t['bg'], t['card'], t['card_bd']
+    C_INPUT, C_TEXT, C_MUTED = t['input'], t['text'], t['muted']
+    C_ACCENT, C_ACCENT_H, C_HOVER = t['accent'], t['accent_h'], t['hover']
+    # 内容框 / 演示框统一外观
+    TEXT_OPTS = dict(
+        wrap='none', font=FONT_MONO, bg=C_INPUT, fg=C_TEXT,
+        insertbackground=C_TEXT, selectbackground=C_ACCENT,
+        selectforeground='#FFFFFF', relief='flat',
+        highlightthickness=1, highlightbackground=C_CARD_BD,
+        padx=8, pady=6,
+    )
+    return t
+
+
+def _current_palette() -> dict:
+    return dict(bg=C_BG, card=C_CARD, card_bd=C_CARD_BD, input=C_INPUT,
+                text=C_TEXT, muted=C_MUTED, accent=C_ACCENT,
+                accent_h=C_ACCENT_H, hover=C_HOVER)
+
+
+# tk 控件上会被直接着色的选项（ttk 控件交给样式表，不走这里）
+_REMAP_OPTS = (
+    'bg', 'background', 'fg', 'foreground',
+    'activebackground', 'activeforeground', 'disabledforeground',
+    'troughcolor', 'insertbackground', 'insertcolor',
+    'selectbackground', 'selectforeground',
+    'highlightbackground', 'highlightcolor',
+    'bordercolor', 'lightcolor', 'darkcolor', 'fieldbackground', 'arrowcolor',
+)
+
+
+def _retheme_walk(w, remap) -> None:
+    """把控件树里旧配色的着色选项换成新配色（不认识的选项跳过，绝不抛错）。"""
+    for opt in _REMAP_OPTS:
+        try:
+            v = w.cget(opt)
+        except Exception:
+            continue
+        if isinstance(v, str):
+            nv = remap.get(v.lower())
+            if nv and nv != v:
+                try:
+                    w.configure(**{opt: nv})
+                except Exception:
+                    pass
+    for ch in w.winfo_children():
+        _retheme_walk(ch, remap)
+
+
+def _theme_pref_path() -> str:
+    """主题偏好文件（%LOCALAPPDATA%\\\\TyperSimulator\\\\theme.txt，失败也无所谓）。"""
+    base = os.path.join(os.environ.get('LOCALAPPDATA') or _tmp_dir(),
+                        'TyperSimulator')
+    try:
+        os.makedirs(base, exist_ok=True)
+    except Exception:
+        base = _tmp_dir()
+    return os.path.join(base, 'theme.txt')
+
+
+def _load_theme_pref() -> str:
+    try:
+        with open(_theme_pref_path(), encoding='utf-8') as f:
+            s = f.read().strip().lower()
+        return 'light' if s.startswith('l') else 'dark'
+    except Exception:
+        return THEME_DEFAULT
+
+
+def _save_theme_pref(name: str) -> None:
+    try:
+        with open(_theme_pref_path(), 'w', encoding='utf-8') as f:
+            f.write(name)
+    except Exception:
+        pass
+
+
+_use_theme(THEME_DEFAULT)
+
+
 class App:
     def __init__(self, root: tk.Tk):
         self.root = root
@@ -1168,6 +1333,10 @@ class App:
         self._countdown_job = None
         self._target_job = None
 
+        # 主题（深色/浅色）：按上次偏好先换配色再建 UI
+        self.theme = tk.StringVar(value=_load_theme_pref())
+        _use_theme(self.theme.get())
+
         self._build_ui()
 
         # 热键回调只往队列丢消息，由主线程 _poll 处理（线程安全）
@@ -1181,147 +1350,262 @@ class App:
         self._poll()
 
     # ---------- 界面 ----------
+    # ---------- 界面 ----------
+    def _apply_theme(self):
+        """深色卡片主题（仿 Campfire）：clam 底 + 全套配色。"""
+        st = ttk.Style(self.root)
+        try:
+            st.theme_use('clam')
+        except tk.TclError:
+            pass
+        st.configure('.', background=C_BG, foreground=C_TEXT,
+                     bordercolor=C_CARD_BD, darkcolor=C_BG, lightcolor=C_BG,
+                     troughcolor=C_INPUT, selectbackground=C_ACCENT,
+                     selectforeground='#FFFFFF', insertcolor=C_TEXT,
+                     fieldbackground=C_INPUT, font=FONT_UI)
+        st.configure('TFrame', background=C_BG)
+        st.configure('TLabel', background=C_BG, foreground=C_TEXT, font=FONT_UI)
+        st.configure('Card.TLabel', background=C_CARD, foreground=C_TEXT,
+                     font=FONT_UI)
+        st.configure('Muted.TLabel', background=C_BG, foreground=C_MUTED,
+                     font=FONT_SMALL)
+        st.configure('Hint.TLabel', background=C_CARD, foreground=C_MUTED,
+                     font=FONT_SMALL)
+        st.configure('TButton', background=C_CARD_BD, foreground=C_TEXT,
+                     borderwidth=0, focusthickness=0, focuscolor=C_CARD_BD,
+                     padding=(12, 6))
+        st.map('TButton',
+               background=[('active', C_HOVER), ('pressed', C_HOVER)],
+               foreground=[('disabled', C_MUTED)])
+        st.configure('Accent.TButton', background=C_ACCENT, foreground='#FFFFFF',
+                     borderwidth=0, focusthickness=0, focuscolor=C_ACCENT,
+                     padding=(16, 7))
+        st.map('Accent.TButton',
+               background=[('active', C_ACCENT_H), ('pressed', C_ACCENT_H),
+                          ('disabled', C_CARD_BD)])
+        st.configure('TEntry', fieldbackground=C_INPUT, foreground=C_TEXT,
+                     insertcolor=C_TEXT, bordercolor=C_CARD_BD,
+                     lightcolor=C_CARD_BD, darkcolor=C_CARD_BD, padding=4)
+        st.map('TEntry', bordercolor=[('focus', C_ACCENT)],
+               lightcolor=[('focus', C_ACCENT)], darkcolor=[('focus', C_ACCENT)])
+        st.configure('TSpinbox', fieldbackground=C_INPUT, foreground=C_TEXT,
+                     insertcolor=C_TEXT, bordercolor=C_CARD_BD,
+                     lightcolor=C_CARD_BD, darkcolor=C_CARD_BD,
+                     arrowcolor=C_MUTED, padding=2)
+        st.map('TSpinbox', bordercolor=[('focus', C_ACCENT)],
+               lightcolor=[('focus', C_ACCENT)], darkcolor=[('focus', C_ACCENT)])
+        # 单选/复选指示器：选中=强调色实心（不画勾/点——勾形小尺寸下像个叉
+        # 容易误读，用户要求实心），未选=深底描边空框。
+        # 旧版只配 background——勾色继承 '.' 的浅灰，画在 clam 默认白底上
+        # 几乎隐形，选中/未选看不出差别；这里把填充、勾色、描边、尺寸全部
+        # 按 selected 状态拉开对比。indicatorcolor/indicatorrelief 是
+        # alt/default 主题同名元素的旧选项，一并配置以防换主题时回退。
+        for _sty in ('TCheckbutton', 'TRadiobutton'):
+            st.configure(_sty, background=C_CARD, foreground=C_TEXT,
+                         focuscolor=C_CARD,
+                         indicatorsize=13, indicatormargin=(0, 0, 6, 0),
+                         indicatorbackground=C_INPUT, indicatorcolor=C_INPUT,
+                         indicatorforeground=C_ACCENT,
+                         indicatorrelief='flat', indicatorborderwidth=1,
+                         upperbordercolor=C_CARD_BD,
+                         lowerbordercolor=C_CARD_BD)
+            st.map(_sty,
+                   background=[('active', C_CARD)],
+                   foreground=[('active', C_ACCENT_H)],
+                   indicatorbackground=[('selected', C_ACCENT),
+                                        ('!selected', C_INPUT)],
+                   indicatorcolor=[('selected', C_ACCENT),
+                                   ('!selected', C_INPUT)],
+                   indicatorforeground=[('selected', C_ACCENT)],
+                   upperbordercolor=[('selected', C_ACCENT_H),
+                                     ('!selected', C_CARD_BD)],
+                   lowerbordercolor=[('selected', C_ACCENT_H),
+                                     ('!selected', C_CARD_BD)])
+        st.configure('Horizontal.TProgressbar', background=C_ACCENT,
+                     troughcolor=C_INPUT, thickness=8, bordercolor=C_INPUT,
+                     lightcolor=C_ACCENT, darkcolor=C_ACCENT)
+        st.configure('TScrollbar', background=C_CARD_BD, troughcolor=C_INPUT,
+                     arrowcolor=C_MUTED, bordercolor=C_INPUT)
+        st.map('TScrollbar', background=[('active', C_HOVER)])
+        st.configure('TSizegrip', background=C_BG)
+
+    def _card(self, parent, title, **pack):
+        """卡片容器：深色面板 + 强调色小标题，返回内容区 Frame。"""
+        card = tk.Frame(parent, bg=C_CARD, padx=12, pady=10,
+                        highlightthickness=1, highlightbackground=C_CARD_BD)
+        card.pack(**pack)
+        tk.Label(card, text=title, font=FONT_CARD, bg=C_CARD,
+                 fg=C_ACCENT).pack(anchor='w')
+        body = tk.Frame(card, bg=C_CARD)
+        body.pack(fill='both', expand=True, pady=(8, 0))
+        return body
+
+    def _btn(self, parent, text, command, primary=False):
+        return ttk.Button(parent, text=text, command=command,
+                          style='Accent.TButton' if primary else 'TButton')
+
     def _build_ui(self):
-        top = ttk.LabelFrame(self.root, text=' 内容来源 ', padding=(8, 6))
-        top.pack(fill='x', padx=10, pady=(8, 0))
-        ttk.Button(top, text='选择文件…', command=self._pick_file).pack(side='left')
-        ttk.Button(top, text='粘贴剪贴板',
-                   command=self._paste_clipboard).pack(side='left', padx=6)
-        ttk.Button(top, text='清空',
-                   command=lambda: self.preview.delete('1.0', 'end')
-                   ).pack(side='left')
-        self.file_lbl = ttk.Label(top, text='（未选择文件）', padding=(8, 0))
-        self.file_lbl.pack(side='left', padx=(12, 0))
-        self.info_lbl = ttk.Label(top, text='')
-        self.info_lbl.pack(side='right')
+        self._apply_theme()
+        self.root.configure(bg=C_BG)
 
-        mid = ttk.Frame(self.root, padding=(10, 0))
-        mid.pack(fill='both', expand=True)
+        # 顶栏：标题
+        head = tk.Frame(self.root, bg=C_BG)
+        head.pack(fill='x', padx=16, pady=(12, 0))
+        tk.Label(head, text='文件打字模拟器', font=FONT_TITLE, bg=C_BG,
+                 fg=C_TEXT).pack(side='left')
 
-        prev_box = ttk.LabelFrame(mid, text=' 内容（选文件，或直接粘贴/编辑） ', padding=4)
-        prev_box.pack(side='left', fill='both', expand=True, padx=(0, 4))
-        self.preview = tk.Text(prev_box, wrap='none', width=44, height=12)
-        pv = ttk.Scrollbar(prev_box, orient='vertical', command=self.preview.yview)
-        ph = ttk.Scrollbar(prev_box, orient='horizontal', command=self.preview.xview)
+        # 主体两栏：左侧内容区 / 右侧设置区
+        main = tk.Frame(self.root, bg=C_BG)
+        main.pack(fill='both', expand=True, padx=12, pady=10)
+        main.columnconfigure(0, weight=3)
+        main.columnconfigure(1, weight=2)
+        main.rowconfigure(0, weight=1)
+        left = tk.Frame(main, bg=C_BG)
+        left.grid(row=0, column=0, sticky='nsew', padx=(0, 6))
+        right = tk.Frame(main, bg=C_BG)
+        right.grid(row=0, column=1, sticky='nsew', padx=(6, 0))
+
+        # 左：内容来源
+        body = self._card(left, '内容来源', fill='x', pady=(0, 8))
+        row = tk.Frame(body, bg=C_CARD)
+        row.pack(fill='x')
+        self._btn(row, '选择文件…', self._pick_file).pack(side='left')
+        self._btn(row, '粘贴剪贴板',
+                  self._paste_clipboard).pack(side='left', padx=6)
+        self._btn(row, '清空',
+                  lambda: self.preview.delete('1.0', 'end')).pack(side='left')
+        self.file_lbl = ttk.Label(body, text='（未选择文件）',
+                                  style='Card.TLabel')
+        self.file_lbl.pack(anchor='w', pady=(6, 0))
+        self.info_lbl = ttk.Label(body, text='', style='Hint.TLabel')
+        self.info_lbl.pack(anchor='w')
+
+        # 左：内容（可编辑）
+        body = self._card(left, '内容（选文件，或直接粘贴 / 编辑）',
+                          fill='both', expand=True, pady=(0, 8))
+        self.preview = tk.Text(body, width=44, height=10, **TEXT_OPTS)
+        pv = ttk.Scrollbar(body, orient='vertical', command=self.preview.yview)
+        ph = ttk.Scrollbar(body, orient='horizontal', command=self.preview.xview)
         self.preview.configure(yscrollcommand=pv.set, xscrollcommand=ph.set)
         self.preview.grid(row=0, column=0, sticky='nsew')
         pv.grid(row=0, column=1, sticky='ns')
         ph.grid(row=1, column=0, sticky='ew')
-        prev_box.rowconfigure(0, weight=1)
-        prev_box.columnconfigure(0, weight=1)
+        body.rowconfigure(0, weight=1)
+        body.columnconfigure(0, weight=1)
 
-        demo_box = ttk.LabelFrame(mid, text=' 内置演示框（演示模式在这里打字） ', padding=4)
-        demo_box.pack(side='left', fill='both', expand=True, padx=(4, 0))
-        self.demo = tk.Text(demo_box, wrap='none', width=40, height=12)
+        # 左：内置演示框
+        body = self._card(left, '内置演示框（演示模式在这里打字）',
+                          fill='both', expand=True)
+        self.demo = tk.Text(body, width=44, height=8, **TEXT_OPTS)
         self.demo.bind('<Button-1>', self._demo_clicked)
-        dv = ttk.Scrollbar(demo_box, orient='vertical', command=self.demo.yview)
+        dv = ttk.Scrollbar(body, orient='vertical', command=self.demo.yview)
         self.demo.configure(yscrollcommand=dv.set)
         self.demo.grid(row=0, column=0, sticky='nsew')
         dv.grid(row=0, column=1, sticky='ns')
-        ttk.Button(demo_box, text='清空演示框',
-                   command=lambda: self.demo.delete('1.0', 'end')
-                   ).grid(row=1, column=0, columnspan=2, sticky='ew', pady=(4, 0))
-        demo_box.rowconfigure(0, weight=1)
-        demo_box.columnconfigure(0, weight=1)
+        self._btn(body, '清空演示框',
+                  lambda: self.demo.delete('1.0', 'end')).grid(
+            row=1, column=0, columnspan=2, sticky='ew', pady=(6, 0))
+        body.rowconfigure(0, weight=1)
+        body.columnconfigure(0, weight=1)
 
-        setf = ttk.LabelFrame(self.root, text=' 打字设置 ', padding=(10, 6))
-        setf.pack(fill='x', padx=10, pady=(8, 0))
-
-        row1 = ttk.Frame(setf)
-        row1.pack(fill='x', pady=(0, 4))
-        row2 = ttk.Frame(setf)
-        row2.pack(fill='x')
-
+        # 右：打字设置
+        body = self._card(right, '打字设置', fill='x', pady=(0, 8))
         # 打字速度：输入框（直接键入每秒字符数）在上，滑条在下，双向同步
-        row0 = ttk.Frame(setf)
-        row0.pack(fill='x', pady=(0, 2))
         self.cps = tk.IntVar(value=15)
         self.cps_entry = tk.StringVar(value='15')
-        ttk.Label(row0, text='每秒字符数（1–500）').pack(side='left')
-        self.cps_entry_ctrl = ttk.Entry(row0, textvariable=self.cps_entry,
+        sp = tk.Frame(body, bg=C_CARD)
+        sp.pack(fill='x')
+        ttk.Label(sp, text='每秒字符数（1–500）',
+                  style='Card.TLabel').pack(side='left')
+        self.cps_entry_ctrl = ttk.Entry(sp, textvariable=self.cps_entry,
                                         width=6, justify='center')
-        self.cps_entry_ctrl.pack(side='left', padx=(6, 0))
+        self.cps_entry_ctrl.pack(side='right')
         self.cps_entry_ctrl.bind('<Return>', self._apply_cps_entry)
         self.cps_entry_ctrl.bind('<FocusOut>', self._apply_cps_entry)
 
-        self.scale_ctrl = tk.Scale(row1, from_=1, to=500, orient='horizontal',
-                                   variable=self.cps, length=240,
-                                   command=self._cps_from_scale)
-        self.scale_ctrl.pack(side='left', padx=(0, 14))
+        self.scale_ctrl = tk.Scale(body, from_=1, to=500, orient='horizontal',
+                                   variable=self.cps, length=220,
+                                   command=self._cps_from_scale,
+                                   bg=C_CARD, fg=C_TEXT, troughcolor=C_INPUT,
+                                   activebackground=C_ACCENT,
+                                   highlightthickness=0, relief='flat')
+        self.scale_ctrl.pack(fill='x', pady=(2, 6))
 
         self.jitter = tk.BooleanVar(value=True)
-        self.jitter_cb = ttk.Checkbutton(row1, text='模拟抖动（更像真人）',
+        self.jitter_cb = ttk.Checkbutton(body, text='模拟抖动（更像真人）',
                                          variable=self.jitter)
-        self.jitter_cb.pack(side='left', padx=(0, 14))
-
+        self.jitter_cb.pack(anchor='w')
         self.hard = tk.BooleanVar(value=False)
-        ttk.Checkbutton(row1, text='硬输入（不限速直灌）', variable=self.hard,
-                        command=self._sync_speed_state).pack(side='left')
+        ttk.Checkbutton(body, text='硬输入（不限速直灌）', variable=self.hard,
+                        command=self._sync_speed_state).pack(anchor='w')
 
-        ttk.Label(row2, text='开始倒计时（秒）').pack(side='left')
+        cd = tk.Frame(body, bg=C_CARD)
+        cd.pack(fill='x', pady=(6, 0))
+        ttk.Label(cd, text='开始倒计时（秒）',
+                  style='Card.TLabel').pack(side='left')
         self.countdown = tk.IntVar(value=3)
-        ttk.Spinbox(row2, from_=0, to=10, textvariable=self.countdown,
-                    width=3).pack(side='left', padx=(4, 16))
-
+        ttk.Spinbox(cd, from_=0, to=10, textvariable=self.countdown,
+                    width=3).pack(side='left', padx=(6, 0))
         self.mode = tk.StringVar(value='external')
-        ttk.Label(row2, text='打到').pack(side='left')
-        ttk.Radiobutton(row2, text='外部窗口（点击处）',
+        ttk.Label(cd, text='打到', style='Card.TLabel').pack(side='left',
+                                                            padx=(12, 0))
+        ttk.Radiobutton(cd, text='外部窗口',
                         variable=self.mode, value='external'
-                        ).pack(side='left', padx=(4, 6))
-        ttk.Radiobutton(row2, text='内置演示框',
+                        ).pack(side='left', padx=(4, 4))
+        ttk.Radiobutton(cd, text='演示框',
                         variable=self.mode, value='demo').pack(side='left')
 
-        io = ttk.Frame(self.root, padding=(10, 8, 10, 0))
-        io.pack(fill='x')
-
-        method_box = ttk.LabelFrame(io, text=' 输入方式 ', padding=(10, 6))
-        method_box.pack(side='left', fill='both', expand=True, padx=(0, 4))
+        # 右：输入方式
+        body = self._card(right, '输入方式', fill='x', pady=(0, 8))
         self.input_method = tk.StringVar(value='msg')
-        ttk.Radiobutton(method_box, text='消息（推荐）', value='msg',
-                        variable=self.input_method
-                        ).grid(row=0, column=0, sticky='w', padx=(0, 14))
-        ttk.Radiobutton(method_box, text='逐字模拟', value='unicode',
-                        variable=self.input_method
-                        ).grid(row=0, column=1, sticky='w')
-        ttk.Radiobutton(method_box, text='真实按键（英文）', value='keys',
-                        variable=self.input_method
-                        ).grid(row=1, column=0, sticky='w', padx=(0, 14), pady=(2, 0))
-        ttk.Radiobutton(method_box, text='粘贴', value='paste',
-                        variable=self.input_method
-                        ).grid(row=1, column=1, sticky='w', pady=(2, 0))
-        ttk.Label(method_box,
-                  text='消息=免焦点直投（网页/微信都能进）｜逐字=普通程序｜粘贴=大段文本快',
-                  foreground='#666').grid(row=2, column=0, columnspan=2,
-                                          sticky='w', pady=(4, 0))
+        for _label, _val in (('消息（推荐）', 'msg'), ('逐字模拟', 'unicode'),
+                             ('真实按键（英文）', 'keys'), ('粘贴', 'paste')):
+            ttk.Radiobutton(body, text=_label, value=_val,
+                            variable=self.input_method).pack(anchor='w')
+        ttk.Label(body,
+                  text='消息=免焦点直投（网页/微信都能进）\n'
+                       '逐字=普通程序｜粘贴=大段文本快',
+                  style='Hint.TLabel', justify='left').pack(anchor='w',
+                                                            pady=(6, 0))
 
-        opt_box = ttk.LabelFrame(io, text=' 选项 ', padding=(10, 6))
-        opt_box.pack(side='left', fill='both', expand=True, padx=(4, 0))
+        # 右：选项
+        body = self._card(right, '选项', fill='x')
         self.nl_shift = tk.BooleanVar(value=True)
-        ttk.Checkbutton(opt_box, text='换行用 Shift+回车（聊天窗不发送）',
-                        variable=self.nl_shift).grid(row=0, column=0, sticky='w')
+        ttk.Checkbutton(body, text='换行用 Shift+回车（聊天窗不发送）',
+                        variable=self.nl_shift).pack(anchor='w')
         self.pre_click = tk.BooleanVar(value=False)
-        ttk.Checkbutton(opt_box, text='开打前点击目标一下（消息方式不需要）',
-                        variable=self.pre_click).grid(row=1, column=0, sticky='w',
-                                                      pady=(2, 0))
+        ttk.Checkbutton(body, text='开打前点击目标一下（消息方式不需要）',
+                        variable=self.pre_click).pack(anchor='w', pady=(2, 0))
         self.topmost = tk.BooleanVar(value=True)
-        ttk.Checkbutton(opt_box, text='窗口置顶（切页面也保持最上层）',
+        ttk.Checkbutton(body, text='窗口置顶（切页面也保持最上层）',
                         variable=self.topmost,
-                        command=self._toggle_topmost).grid(row=2, column=0, sticky='w',
+                        command=self._toggle_topmost).pack(anchor='w',
                                                            pady=(2, 0))
+        # 主题：深色 / 浅色 即点即换
+        theme_row = tk.Frame(body, bg=C_CARD)
+        theme_row.pack(fill='x', pady=(8, 0))
+        ttk.Label(theme_row, text='主题', style='Card.TLabel').pack(side='left')
+        ttk.Radiobutton(theme_row, text='深色', value='dark',
+                        variable=self.theme,
+                        command=self._switch_theme).pack(side='left',
+                                                         padx=(10, 0))
+        ttk.Radiobutton(theme_row, text='浅色', value='light',
+                        variable=self.theme,
+                        command=self._switch_theme).pack(side='left',
+                                                         padx=(10, 0))
 
-        ctrl = ttk.Frame(self.root, padding=(10, 8, 10, 4))
-        ctrl.pack(fill='x')
-        self.start_btn = ttk.Button(ctrl, text='开始 (F6)', width=16,
-                                    command=self._toggle)
+        # 底部：控制条 + 状态栏
+        ctrl = tk.Frame(self.root, bg=C_BG)
+        ctrl.pack(fill='x', padx=16, pady=(2, 4))
+        self.start_btn = self._btn(ctrl, '开始 (F6)', self._toggle, primary=True)
         self.start_btn.pack(side='left')
-        ttk.Button(ctrl, text='停止 (Esc)', width=12,
-                   command=self._stop).pack(side='left', padx=6)
+        self._btn(ctrl, '停止 (Esc)', self._stop).pack(side='left', padx=8)
         self.bar = ttk.Progressbar(ctrl, mode='determinate')
-        self.bar.pack(side='left', fill='x', expand=True, padx=8)
+        self.bar.pack(side='left', fill='x', expand=True, padx=(8, 0))
 
-        bot = ttk.Frame(self.root, padding=(10, 0, 10, 6))
-        bot.pack(fill='x')
-        self.status = ttk.Label(bot, text='请先选择文件')
+        bot = tk.Frame(self.root, bg=C_BG)
+        bot.pack(fill='x', padx=16, pady=(0, 8))
+        self.status = ttk.Label(bot, text='请先选择文件', style='Muted.TLabel')
         self.status.pack(side='left')
         ttk.Sizegrip(bot).pack(side='right')  # 右下角显式拖拽手柄，随时可拉伸窗口
 
@@ -1377,6 +1661,23 @@ class App:
         self.scale_ctrl.config(state=st)
         self.jitter_cb.config(state=st)
         self.cps_entry_ctrl.config(state=st)
+
+    def _switch_theme(self) -> None:
+        """切换深/浅主题：改模块配色常量 → 刷 ttk 样式 → 刷 tk 控件着色。"""
+        name = self.theme.get()
+        if name not in THEMES:
+            name = THEME_DEFAULT
+        old = _current_palette()
+        new = _use_theme(name)
+        remap = {str(old[k]).lower(): new[k] for k in old}
+        try:
+            self._apply_theme()
+            _retheme_walk(self.root, remap)
+            self.root.configure(bg=C_BG)
+            _save_theme_pref(name)
+            _log(f'主题 → {name}')
+        except Exception as e:
+            _log(f'主题切换失败：{e!r}')
 
     # ---------- 状态机 ----------
     def _toggle_topmost(self) -> None:
@@ -1529,7 +1830,8 @@ class App:
             elif method == 'msg':
                 sink = MsgKeySink(target=target, nl_shift=bool(self.nl_shift.get()))
             else:
-                sink = OsKeySink(target=target, compat=(method == 'keys'))
+                sink = OsKeySink(target=target, compat=(method == 'keys'),
+                                 nl_shift=bool(self.nl_shift.get()))
             self._integrity_warn = False
             me = _integrity_of(None)
             other = _integrity_of_hwnd(target)
@@ -1765,14 +2067,14 @@ def main():
 # ============================================================
 
 def _make_work_dir() -> str:
-    """自建一个临时工作目录返回路径；调用方用完自己 shutil.rmtree 删掉。
+    """自建一个临时工作目录返回路径；调用方用完自己 _rmtree 删掉。
 
     不用 tempfile.mkdtemp / TemporaryDirectory：它们内部按 0o700 建目录，
     在带权限模拟的受限环境（某些沙箱）里会把目录锁成连创建它的进程自己
     都写不进、删不掉，自测就莫名其妙挂在 PermissionError 上。
     这里不传 mode 走默认权限，实测各环境都能正常读写。
     """
-    bases = [tempfile.gettempdir(),
+    bases = [_tmp_dir(),
              os.path.dirname(os.path.abspath(__file__)),
              os.getcwd()]
     err: Exception | None = None
@@ -1835,7 +2137,7 @@ def _selftest():
         text, enc = read_text(dx)
         assert enc == 'docx' and '第一段docx' in text
     finally:
-        shutil.rmtree(td, ignore_errors=True)
+        _rmtree(td)
 
     # 3) 引擎：常速 + 硬输入，逐字回调拼接一致
     sample = '你好ABC123，世界！\n第二行\tTab 😀'
@@ -2073,7 +2375,7 @@ def _e2e() -> None:
                 print('  [3/6] 跨进程（另一进程的窗口）：PASS')
             finally:
                 proc.kill()
-                shutil.rmtree(work, ignore_errors=True)
+                _rmtree(work)
         else:
             print('  [3/6] 跨进程：跳过（找不到 _target_app.py）')
     finally:
