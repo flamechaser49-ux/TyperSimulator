@@ -6,11 +6,13 @@
 
 功能：
 - 内容来源：选文件（txt/cpp/c/py/docx，编码自动识别），或直接在内容框粘贴/编辑
-- 四种输入方式：消息直投（默认，免焦点）/ 逐字模拟 / 真实按键（英文布局）/ 粘贴
+- 五种输入方式：写代码（默认推荐，同消息直投、自动去掉 Tab）/
+  消息（免焦点，换行自动用 Shift+回车）/ 逐字模拟 / 真实按键（英文布局）/ 粘贴
 - 速度每秒 1~500 字符（自动提升系统计时精度）；“模拟抖动”更像真人；
-  “硬输入”不限速直灌
+  “硬输入”直灌（写代码模式自动封顶到 500 字/秒，防 IDE 消息积压）
 - 全局热键：F6 = 开始/暂停/继续，Esc = 停止
 - 外部窗口模式（打到光标点击处）/ 内置演示框模式；深色/浅色主题（默认浅色）
+- 界面进度合并刷新、演示框批量写入，高速度输入时界面保持流畅
 
 运行：python TyperSimulator.py
 自测：python -X utf8 TyperSimulator.py --selftest
@@ -125,6 +127,16 @@ def _clean(text: str) -> str:
     """行尾统一为 \\n；去掉 \\x00 等控制字符（保留 \\n 与 \\t）。"""
     text = text.replace('\r\n', '\n').replace('\r', '\n')
     return ''.join(ch for ch in text if ch in '\n\t' or ch >= ' ')
+
+
+def _strip_code_tabs(text: str) -> str:
+    """「写代码」模式的唯一改写：删除全部 Tab，其余字符（含空格/换行）原样保留。
+
+    IDE 通常会按 Enter 自动缩进，再收到 Tab 会叠加成阶梯；去掉 Tab 后缩进
+    交给 IDE 自己处理。这里连字符串字面量里的 Tab 也一并跳过，保证绝不发出
+    任何 Tab 键/字符。
+    """
+    return text.replace('\t', '')
 
 
 def _read_plain(path: str) -> tuple[str, str]:
@@ -525,7 +537,7 @@ def _focus_ctrl(hwnd) -> tuple:
         return 0, 0, 0
 
 
-APP_BUILD = '2026-11-09-3'
+APP_BUILD = '2026-12-18-2'
 
 _LOG_PATH: str | None = None
 
@@ -820,13 +832,21 @@ class MsgKeySink:
       （Chromium/Qt，无子窗口句柄）退回顶层窗口，由框架自己路由给焦点
       控件。
     换行默认 Shift+Enter（聊天窗口不会触发“回车发送”；网页多行框同样
-    换行），可选真回车。制表符用 Tab 键消息。emoji 等非 BMP 字符按
-    UTF-16 代理对逐单元投递。
+    换行），可选真回车。普通消息模式的制表符用 Tab 键消息；「写代码」
+    模式建 sink 时传 drop_tabs=True，绝不发 Tab（兜底：即使直接调用 send
+    收到 Tab 也跳过、不计入 sent/failed），并用 line_breaks_as_chars=True
+    把换行作为 WM_CHAR 字符直投。原因是 Enter 键消息要靠目标线程
+    TranslateMessage 再合成 WM_CHAR；高速连续投递时新合成的字符会排到
+    后续字符后面，造成换行错位。直接投 WM_CHAR 全程 FIFO，快慢都稳定。
+    emoji 等非 BMP 字符按 UTF-16 代理对逐单元投递。
     """
 
-    def __init__(self, target: int = 0, nl_shift: bool = True):
+    def __init__(self, target: int = 0, nl_shift: bool = True,
+                 drop_tabs: bool = False, line_breaks_as_chars: bool = False):
         self.target = int(target or 0)
         self.nl_shift = bool(nl_shift)
+        self.drop_tabs = bool(drop_tabs)
+        self.line_breaks_as_chars = bool(line_breaks_as_chars)
         self.sent = 0
         self.failed = 0
 
@@ -838,37 +858,49 @@ class MsgKeySink:
             return self.target
         return int(_GetForegroundWindow() or 0)
 
-    def _post(self, msg: int, w: int, l: int = 0) -> bool:
-        return bool(_PostMessageW(self._recv_hwnd(), msg, w, l))
+    def _post(self, msg: int, w: int, l: int = 0, recv: int = 0) -> bool:
+        # recv 由 send() 每条字符只解析一次，同一字符的多个消息（换行组合键、
+        # emoji 代理对）一定投给同一个控件，不会在拆键中途飘到别处。
+        return bool(_PostMessageW(recv or self._recv_hwnd(), msg, w, l))
 
-    def _key(self, vk: int, up: bool = False) -> bool:
+    def _key(self, vk: int, up: bool = False, recv: int = 0) -> bool:
         l = (_MapVirtualKeyW(vk, 0) << 16) | 1
         if up:
             l |= 0xC0000000  # 之前已按下、本次为松开
-        return self._post(WM_KEYUP if up else WM_KEYDOWN, vk, l)
+        return self._post(WM_KEYUP if up else WM_KEYDOWN, vk, l, recv)
 
     def send(self, ch: str) -> None:
+        # 「写代码」模式绝不输出 Tab：正常路径在进引擎前已过滤；这里再兜底，
+        # 防止绕过 App 直接用本 sink 时把 Tab 键消息发给 IDE。
+        if ch == '\t' and self.drop_tabs:
+            return
         # 消息直投不需要焦点/前台（这正是它的意义），窗口还在就投；
         # 目标没了才记失败，绝不会投进别的程序
         if self.target and not _IsWindow(self.target):
             self.failed += 1
             return
+        recv = self._recv_hwnd()
         ok = True
         if ch == '\n':
-            if self.nl_shift:
-                ok = self._key(VK_SHIFT) and ok
-            ok = self._key(VK_RETURN) and ok
-            ok = self._key(VK_RETURN, up=True) and ok
-            if self.nl_shift:
-                ok = self._key(VK_SHIFT, up=True) and ok
+            if self.line_breaks_as_chars:
+                # 写代码：换行就用 WM_CHAR '\n'，与普通字符同队列按序到达。
+                ok = self._post(WM_CHAR, 10, 0, recv)
+            elif self.nl_shift:
+                ok = self._key(VK_SHIFT, recv=recv) and ok
+                ok = self._key(VK_RETURN, recv=recv) and ok
+                ok = self._key(VK_RETURN, up=True, recv=recv) and ok
+                ok = self._key(VK_SHIFT, up=True, recv=recv) and ok
+            else:
+                ok = self._key(VK_RETURN, recv=recv) and ok
+                ok = self._key(VK_RETURN, up=True, recv=recv) and ok
         elif ch == '\t':
-            ok = self._key(VK_TAB) and ok
-            ok = self._key(VK_TAB, up=True) and ok
+            ok = self._key(VK_TAB, recv=recv) and ok
+            ok = self._key(VK_TAB, up=True, recv=recv) and ok
         else:
             b = ch.encode('utf-16-le')
             for i in range(0, len(b), 2):
                 unit = b[i] | (b[i + 1] << 8)
-                ok = self._post(WM_CHAR, unit) and ok
+                ok = self._post(WM_CHAR, unit, recv=recv) and ok
         self.sent += 1
         if not ok:
             self.failed += 1
@@ -1058,7 +1090,8 @@ class TypingEngine:
 
     def start(self, text: str, sink, cps: float = 10, jitter: float = 0.3,
               start_delay: float = 0.0, instant: bool = False,
-              on_start=None, on_char=None, on_done=None, on_stop=None):
+              on_start=None, on_char=None, on_done=None, on_stop=None,
+              on_error=None):
         """开始逐字输出。
 
         cps      每秒字符数（1~500）
@@ -1066,6 +1099,11 @@ class TypingEngine:
         instant  硬输入：字符间不等待全速直灌（cps/jitter 失效）
         on_char(ch, index, total)  每敲一个字符回调
         on_done / on_stop          正常完成 / 被停止时回调
+        on_error(message)          发送/回调异常时回调（不再让界面卡在“正在打字”）
+
+        sink 的收尾也由工作线程负责：正常完成调 finish()，停止/出错调 abort()，
+        并且一定先收尾再发终态回调——避免界面还没来得及处理上一条完成事件，
+        用户已经开始了下一轮，导致剪贴板/键盘布局被上一轮误还原。
         """
         if self._running:
             raise RuntimeError('打字已在进行中，请先停止')
@@ -1075,7 +1113,7 @@ class TypingEngine:
         self._thread = threading.Thread(
             target=self._worker,
             args=(text, sink, cps, jitter, start_delay, instant,
-                  on_start, on_char, on_done, on_stop),
+                  on_start, on_char, on_done, on_stop, on_error),
             daemon=True,
         )
         self._thread.start()
@@ -1091,17 +1129,17 @@ class TypingEngine:
         self._pause_evt.set()  # 唤醒可能挂起的线程
 
     def _worker(self, text, sink, cps, jitter, start_delay, instant,
-                on_start, on_char, on_done, on_stop):
+                on_start, on_char, on_done, on_stop, on_error):
         _winmm.timeBeginPeriod(1)
+        completed = False
+        err = None
         try:
             if start_delay > 0:
                 deadline = time.monotonic() + start_delay
                 while time.monotonic() < deadline:
                     if self._stop_evt.is_set():
-                        if on_stop:
-                            on_stop()
-                        return
-                    time.sleep(0.05)
+                        return  # finally：abort sink → on_stop
+                    time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
             if on_start:
                 on_start()
             chars = list(text)
@@ -1137,16 +1175,40 @@ class TypingEngine:
                 while time.monotonic() < deadline:
                     if self._stop_evt.is_set() or not self._pause_evt.is_set():
                         break
-                    time.sleep(min(0.005, deadline - time.monotonic()))
+                    time.sleep(min(0.005, max(0.0, deadline - time.monotonic())))
             else:
-                if on_done:
-                    on_done()
-                return
-            if on_stop:
-                on_stop()
+                completed = True
+        except Exception as exc:
+            err = exc
+            _log(f'打字线程异常：{type(exc).__name__}: {exc}')
         finally:
+            # 工作线程拥有 sink 的收尾：先收尾，再通知界面终态。
+            try:
+                finalize = getattr(sink, 'finish' if completed else 'abort', None)
+                if callable(finalize):
+                    finalize()
+            except Exception as exc:
+                _log(f'收尾失败（completed={completed}）：{type(exc).__name__}: {exc}')
+                if completed:
+                    completed = False
+                    err = exc
+                elif err is None:
+                    err = exc
             self._running = False
             _winmm.timeEndPeriod(1)
+            try:
+                if err is not None:
+                    if on_error:
+                        on_error(f'{type(err).__name__}: {err}')
+                    elif on_stop:
+                        on_stop()
+                elif completed:
+                    if on_done:
+                        on_done()
+                elif on_stop:
+                    on_stop()
+            except Exception as exc:
+                _log(f'终态回调异常：{type(exc).__name__}: {exc}')
 
 
 class HotkeyListener:
@@ -1193,6 +1255,25 @@ FILETYPES = [
     ('Word 文档', '*.docx'),
     ('所有文件', '*.*'),
 ]
+
+# 输入方式：value 会写进日志。写代码（code）与消息（msg）共用 MsgKeySink
+# 直投路线，差别只在发出去之前删掉所有 Tab。
+# 默认是写代码；Shift+回车不再是一个独立选项，而是「消息」这一模式自带的
+# 换行行为（选消息 = 换行自动 Shift+回车，避免聊天窗误发送）。
+INPUT_METHOD_CHOICES = (
+    ('code', '写代码（去 Tab）', (0, 0)),
+    ('msg', '消息（Shift+回车）', (0, 1)),
+    ('unicode', '逐字模拟', (1, 0)),
+    ('keys', '真实按键', (1, 1)),
+    ('paste', '粘贴', (2, 0)),
+)
+INPUT_METHOD_HINTS = {
+    'code': '默认推荐：与消息同一路线，自动跳过全部 Tab。\n保留空格/换行，普通回车换行让 IDE 自动缩进。',
+    'msg': '直投窗口消息，免焦点；网页 / 微信通用。\n换行自动用 Shift+回车，避免聊天窗发送。',
+    'unicode': '合成 Unicode 字符，需要前台和焦点。\n普通程序通用（普通回车换行），中文、emoji 都行。',
+    'keys': '发送扫描码，需要前台；临时切英文布局后还原。\n普通回车换行；适合只认真实按键的程序。',
+    'paste': '剪贴板 + Ctrl+V 分批粘贴，大段文本最快。\n文本自带换行，会被禁止粘贴的网页拦住。',
+}
 
 
 # ============================================================
@@ -1308,17 +1389,21 @@ _use_theme(THEME_DEFAULT)
 
 
 class App:
+    POLL_MS = 33            # 主线程轮询节奏：约 30 fps，进度条和状态栏够顺滑也不刷屏
+    PROGRESS_INTERVAL = 0.04  # 进度/状态最多每 40ms 更新一次，硬输入也不会灌爆 UI 队列
+    CODE_HARD_CPS = 500     # 写代码勾硬输入时的上限：IDE 消化消息有延迟，直灌会积压/卡顿
+
     def __init__(self, root: tk.Tk):
         self.root = root
         root.title('文件打字模拟器')
         # 窗口尺寸自适应屏幕（DPI感知后是物理像素，小屏自动缩小）并居中
         sw = root.winfo_screenwidth()
         sh = root.winfo_screenheight()
-        w = max(740, min(980, sw - 60))
-        h = max(500, min(640, sh - 140))
+        w = max(780, min(1040, sw - 70))
+        h = max(540, min(760, sh - 130))
         x, y = max(0, (sw - w) // 2), max(0, (sh - h) // 2 - 20)
         root.geometry(f'{w}x{h}+{x}+{y}')
-        root.minsize(720, 480)
+        root.minsize(760, 540)
         # F11 最大化/还原（仅本窗口获得焦点时生效，不干扰其他程序）
         root.bind('<F11>', lambda e: root.state(
             'normal' if root.state() == 'zoomed' else 'zoomed'))
@@ -1332,6 +1417,14 @@ class App:
         self.q: queue.Queue = queue.Queue()
         self._countdown_job = None
         self._target_job = None
+        # 每次开打分配新 run_id；旧一轮残留的队列事件不会改动新一轮的界面。
+        self._run_id = 0
+        self._active_sink = None
+        self._integrity_warn = False
+        self._pre_click_flag = False
+        self._filtered_tabs = 0
+        self._demo_buf: list[str] = []
+        self._demo_lock = threading.Lock()
 
         # 主题（深色/浅色）：按上次偏好先换配色再建 UI
         self.theme = tk.StringVar(value=_load_theme_pref())
@@ -1371,15 +1464,23 @@ class App:
                      font=FONT_SMALL)
         st.configure('Hint.TLabel', background=C_CARD, foreground=C_MUTED,
                      font=FONT_SMALL)
+        st.configure('Footer.TLabel', background=C_CARD, foreground=C_MUTED,
+                     font=FONT_SMALL)
         st.configure('TButton', background=C_CARD_BD, foreground=C_TEXT,
                      borderwidth=0, focusthickness=0, focuscolor=C_CARD_BD,
-                     padding=(12, 6))
+                     padding=(10, 5))
         st.map('TButton',
                background=[('active', C_HOVER), ('pressed', C_HOVER)],
                foreground=[('disabled', C_MUTED)])
+        st.configure('Ghost.TButton', background=C_CARD, foreground=C_MUTED,
+                     borderwidth=0, focusthickness=0, focuscolor=C_CARD,
+                     padding=(8, 4))
+        st.map('Ghost.TButton',
+               background=[('active', C_HOVER), ('pressed', C_HOVER)],
+               foreground=[('active', C_TEXT), ('disabled', C_MUTED)])
         st.configure('Accent.TButton', background=C_ACCENT, foreground='#FFFFFF',
                      borderwidth=0, focusthickness=0, focuscolor=C_ACCENT,
-                     padding=(16, 7))
+                     padding=(18, 7))
         st.map('Accent.TButton',
                background=[('active', C_ACCENT_H), ('pressed', C_ACCENT_H),
                           ('disabled', C_CARD_BD)])
@@ -1400,9 +1501,10 @@ class App:
         # 几乎隐形，选中/未选看不出差别；这里把填充、勾色、描边、尺寸全部
         # 按 selected 状态拉开对比。indicatorcolor/indicatorrelief 是
         # alt/default 主题同名元素的旧选项，一并配置以防换主题时回退。
-        for _sty in ('TCheckbutton', 'TRadiobutton'):
-            st.configure(_sty, background=C_CARD, foreground=C_TEXT,
-                         focuscolor=C_CARD,
+        for _sty, _bg in (('TCheckbutton', C_CARD), ('TRadiobutton', C_CARD),
+                          ('Header.TRadiobutton', C_BG)):
+            st.configure(_sty, background=_bg, foreground=C_TEXT,
+                         focuscolor=_bg,
                          indicatorsize=13, indicatormargin=(0, 0, 6, 0),
                          indicatorbackground=C_INPUT, indicatorcolor=C_INPUT,
                          indicatorforeground=C_ACCENT,
@@ -1410,7 +1512,7 @@ class App:
                          upperbordercolor=C_CARD_BD,
                          lowerbordercolor=C_CARD_BD)
             st.map(_sty,
-                   background=[('active', C_CARD)],
+                   background=[('active', _bg)],
                    foreground=[('active', C_ACCENT_H)],
                    indicatorbackground=[('selected', C_ACCENT),
                                         ('!selected', C_INPUT)],
@@ -1427,63 +1529,88 @@ class App:
         st.configure('TScrollbar', background=C_CARD_BD, troughcolor=C_INPUT,
                      arrowcolor=C_MUTED, bordercolor=C_INPUT)
         st.map('TScrollbar', background=[('active', C_HOVER)])
-        st.configure('TSizegrip', background=C_BG)
+        st.configure('TSizegrip', background=C_CARD)
 
     def _card(self, parent, title, **pack):
-        """卡片容器：深色面板 + 强调色小标题，返回内容区 Frame。"""
-        card = tk.Frame(parent, bg=C_CARD, padx=12, pady=10,
+        """卡片容器：细边框 + 橙色短标识 + 深色小标题，返回内容区 Frame。"""
+        card = tk.Frame(parent, bg=C_CARD, padx=12, pady=9,
                         highlightthickness=1, highlightbackground=C_CARD_BD)
         card.pack(**pack)
-        tk.Label(card, text=title, font=FONT_CARD, bg=C_CARD,
-                 fg=C_ACCENT).pack(anchor='w')
+        hdr = tk.Frame(card, bg=C_CARD)
+        hdr.pack(fill='x')
+        bar = tk.Frame(hdr, bg=C_ACCENT, width=3, height=16)
+        bar.pack(side='left', padx=(0, 7))
+        bar.pack_propagate(False)
+        tk.Label(hdr, text=title, font=FONT_CARD, bg=C_CARD,
+                 fg=C_TEXT).pack(side='left')
         body = tk.Frame(card, bg=C_CARD)
-        body.pack(fill='both', expand=True, pady=(8, 0))
+        body.pack(fill='both', expand=True, pady=(7, 0))
         return body
 
-    def _btn(self, parent, text, command, primary=False):
-        return ttk.Button(parent, text=text, command=command,
-                          style='Accent.TButton' if primary else 'TButton')
+    def _btn(self, parent, text, command, primary=False, ghost=False):
+        style = ('Accent.TButton' if primary else
+                 'Ghost.TButton' if ghost else 'TButton')
+        return ttk.Button(parent, text=text, command=command, style=style)
 
     def _build_ui(self):
         self._apply_theme()
         self.root.configure(bg=C_BG)
 
-        # 顶栏：标题
+        # 顶栏：标题 + 副标题；外观切换放在右上角，不再挤占设置卡片。
         head = tk.Frame(self.root, bg=C_BG)
-        head.pack(fill='x', padx=16, pady=(12, 0))
-        tk.Label(head, text='文件打字模拟器', font=FONT_TITLE, bg=C_BG,
-                 fg=C_TEXT).pack(side='left')
+        head.pack(fill='x', padx=18, pady=(12, 2))
+        title_box = tk.Frame(head, bg=C_BG)
+        title_box.pack(side='left')
+        tk.Label(title_box, text='文件打字模拟器', font=FONT_TITLE, bg=C_BG,
+                 fg=C_TEXT).pack(anchor='w')
+        tk.Label(title_box, text='把文字逐字送进当前输入框，禁粘贴的网页也能写',
+                 font=FONT_SMALL, bg=C_BG, fg=C_MUTED).pack(
+                     anchor='w', pady=(1, 0))
+        theme_box = tk.Frame(head, bg=C_BG)
+        theme_box.pack(side='right', anchor='e')
+        ttk.Label(theme_box, text='外观', style='Muted.TLabel').pack(
+            side='left', padx=(0, 4))
+        ttk.Radiobutton(theme_box, text='浅色', value='light',
+                        variable=self.theme, style='Header.TRadiobutton',
+                        command=self._switch_theme).pack(side='left',
+                                                         padx=(4, 0))
+        ttk.Radiobutton(theme_box, text='深色', value='dark',
+                        variable=self.theme, style='Header.TRadiobutton',
+                        command=self._switch_theme).pack(side='left',
+                                                         padx=(8, 0))
 
-        # 主体两栏：左侧内容区 / 右侧设置区
+        # 主体两栏：左侧内容区 / 右侧设置区。
         main = tk.Frame(self.root, bg=C_BG)
-        main.pack(fill='both', expand=True, padx=12, pady=10)
-        main.columnconfigure(0, weight=3)
-        main.columnconfigure(1, weight=2)
+        main.pack(fill='both', expand=True, padx=16, pady=(8, 8))
+        main.columnconfigure(0, weight=3, uniform='cols')
+        main.columnconfigure(1, weight=2, uniform='cols')
         main.rowconfigure(0, weight=1)
         left = tk.Frame(main, bg=C_BG)
         left.grid(row=0, column=0, sticky='nsew', padx=(0, 6))
         right = tk.Frame(main, bg=C_BG)
         right.grid(row=0, column=1, sticky='nsew', padx=(6, 0))
 
-        # 左：内容来源
+        # 左：内容来源（工具条 + 一行状态，去掉多余提示行）。
         body = self._card(left, '内容来源', fill='x', pady=(0, 8))
         row = tk.Frame(body, bg=C_CARD)
         row.pack(fill='x')
         self._btn(row, '选择文件…', self._pick_file).pack(side='left')
         self._btn(row, '粘贴剪贴板',
-                  self._paste_clipboard).pack(side='left', padx=6)
-        self._btn(row, '清空',
-                  lambda: self.preview.delete('1.0', 'end')).pack(side='left')
-        self.file_lbl = ttk.Label(body, text='（未选择文件）',
-                                  style='Card.TLabel')
-        self.file_lbl.pack(anchor='w', pady=(6, 0))
-        self.info_lbl = ttk.Label(body, text='', style='Hint.TLabel')
-        self.info_lbl.pack(anchor='w')
+                  self._paste_clipboard).pack(side='left', padx=(6, 0))
+        self._btn(row, '清空', self._clear_content,
+                  ghost=True).pack(side='left', padx=(2, 0))
+        info_row = tk.Frame(body, bg=C_CARD)
+        info_row.pack(fill='x', pady=(5, 0))
+        self.file_lbl = ttk.Label(info_row, text='未选择文件 · 可直接粘贴或输入',
+                                  style='Hint.TLabel')
+        self.file_lbl.pack(side='left')
+        self.info_lbl = ttk.Label(info_row, text='', style='Hint.TLabel')
+        self.info_lbl.pack(side='right')
 
-        # 左：内容（可编辑）
-        body = self._card(left, '内容（选文件，或直接粘贴 / 编辑）',
-                          fill='both', expand=True, pady=(0, 8))
-        self.preview = tk.Text(body, width=44, height=10, **TEXT_OPTS)
+        # 左：要输入的内容（可编辑）。
+        body = self._card(left, '内容', fill='both', expand=True, pady=(0, 8))
+        self.preview = tk.Text(body, width=44, height=9, **TEXT_OPTS)
+        self.preview.bind('<<Modified>>', self._on_preview_modified)
         pv = ttk.Scrollbar(body, orient='vertical', command=self.preview.yview)
         ph = ttk.Scrollbar(body, orient='horizontal', command=self.preview.xview)
         self.preview.configure(yscrollcommand=pv.set, xscrollcommand=ph.set)
@@ -1493,24 +1620,43 @@ class App:
         body.rowconfigure(0, weight=1)
         body.columnconfigure(0, weight=1)
 
-        # 左：内置演示框
-        body = self._card(left, '内置演示框（演示模式在这里打字）',
-                          fill='both', expand=True)
-        self.demo = tk.Text(body, width=44, height=8, **TEXT_OPTS)
+        # 左：内置演示框（高度收一点，清空改成轻量的文字按钮）。
+        body = self._card(left, '内置演示框', fill='both', expand=True)
+        self.demo = tk.Text(body, width=44, height=5, **TEXT_OPTS)
         self.demo.bind('<Button-1>', self._demo_clicked)
         dv = ttk.Scrollbar(body, orient='vertical', command=self.demo.yview)
         self.demo.configure(yscrollcommand=dv.set)
         self.demo.grid(row=0, column=0, sticky='nsew')
         dv.grid(row=0, column=1, sticky='ns')
-        self._btn(body, '清空演示框',
-                  lambda: self.demo.delete('1.0', 'end')).grid(
-            row=1, column=0, columnspan=2, sticky='ew', pady=(6, 0))
+        demo_bar = tk.Frame(body, bg=C_CARD)
+        demo_bar.grid(row=1, column=0, columnspan=2, sticky='ew', pady=(4, 0))
+        ttk.Label(demo_bar, text='点这里可直接试打（点哪打哪）',
+                  style='Hint.TLabel').pack(side='left')
+        self._btn(demo_bar, '清空',
+                  lambda: self.demo.delete('1.0', 'end'),
+                  ghost=True).pack(side='right')
         body.rowconfigure(0, weight=1)
         body.columnconfigure(0, weight=1)
 
-        # 右：打字设置
-        body = self._card(right, '打字设置', fill='x', pady=(0, 8))
-        # 打字速度：输入框（直接键入每秒字符数）在上，滑条在下，双向同步
+        # 右：输入方式（两列紧凑排布 + 随选择变化的单段说明）。
+        body = self._card(right, '输入方式', fill='x', pady=(0, 8))
+        self.input_method = tk.StringVar(value='code')
+        grid = tk.Frame(body, bg=C_CARD)
+        grid.pack(fill='x')
+        for _val, _label, (_r, _c) in INPUT_METHOD_CHOICES:
+            grid.columnconfigure(_c, weight=1)
+            ttk.Radiobutton(grid, text=_label, value=_val,
+                            variable=self.input_method).grid(
+                                row=_r, column=_c, sticky='w',
+                                padx=(0, 8), pady=(0, 2))
+        self.method_hint = ttk.Label(
+            body, text=INPUT_METHOD_HINTS['code'], style='Hint.TLabel',
+            justify='left')
+        self.method_hint.pack(anchor='w', pady=(5, 0))
+        self.input_method.trace_add('write', self._method_changed)
+
+        # 右：打字节奏（速度、抖动、硬输入、倒计时与目标）。
+        body = self._card(right, '打字节奏', fill='x', pady=(0, 8))
         self.cps = tk.IntVar(value=15)
         self.cps_entry = tk.StringVar(value='15')
         sp = tk.Frame(body, bg=C_CARD)
@@ -1525,91 +1671,106 @@ class App:
 
         self.scale_ctrl = tk.Scale(body, from_=1, to=500, orient='horizontal',
                                    variable=self.cps, length=220,
+                                   showvalue=False,
                                    command=self._cps_from_scale,
                                    bg=C_CARD, fg=C_TEXT, troughcolor=C_INPUT,
                                    activebackground=C_ACCENT,
                                    highlightthickness=0, relief='flat')
-        self.scale_ctrl.pack(fill='x', pady=(2, 6))
+        self.scale_ctrl.pack(fill='x', pady=(0, 3))
 
+        pace = tk.Frame(body, bg=C_CARD)
+        pace.pack(fill='x')
         self.jitter = tk.BooleanVar(value=True)
-        self.jitter_cb = ttk.Checkbutton(body, text='模拟抖动（更像真人）',
+        self.jitter_cb = ttk.Checkbutton(pace, text='模拟抖动',
                                          variable=self.jitter)
-        self.jitter_cb.pack(anchor='w')
+        self.jitter_cb.pack(side='left')
         self.hard = tk.BooleanVar(value=False)
-        ttk.Checkbutton(body, text='硬输入（不限速直灌）', variable=self.hard,
-                        command=self._sync_speed_state).pack(anchor='w')
+        ttk.Checkbutton(pace, text='硬输入（不限速）', variable=self.hard,
+                        command=self._sync_speed_state).pack(
+                            side='left', padx=(14, 0))
 
         cd = tk.Frame(body, bg=C_CARD)
-        cd.pack(fill='x', pady=(6, 0))
-        ttk.Label(cd, text='开始倒计时（秒）',
-                  style='Card.TLabel').pack(side='left')
+        cd.pack(fill='x', pady=(5, 0))
+        ttk.Label(cd, text='倒计时', style='Card.TLabel').pack(side='left')
         self.countdown = tk.IntVar(value=3)
         ttk.Spinbox(cd, from_=0, to=10, textvariable=self.countdown,
-                    width=3).pack(side='left', padx=(6, 0))
+                    width=3).pack(side='left', padx=(5, 14))
         self.mode = tk.StringVar(value='external')
-        ttk.Label(cd, text='打到', style='Card.TLabel').pack(side='left',
-                                                            padx=(12, 0))
-        ttk.Radiobutton(cd, text='外部窗口',
-                        variable=self.mode, value='external'
-                        ).pack(side='left', padx=(4, 4))
-        ttk.Radiobutton(cd, text='演示框',
-                        variable=self.mode, value='demo').pack(side='left')
+        ttk.Label(cd, text='打到', style='Card.TLabel').pack(side='left')
+        ttk.Radiobutton(cd, text='外部窗口', variable=self.mode,
+                        value='external').pack(side='left', padx=(5, 4))
+        ttk.Radiobutton(cd, text='演示框', variable=self.mode,
+                        value='demo').pack(side='left')
 
-        # 右：输入方式
-        body = self._card(right, '输入方式', fill='x', pady=(0, 8))
-        self.input_method = tk.StringVar(value='msg')
-        for _label, _val in (('消息（推荐）', 'msg'), ('逐字模拟', 'unicode'),
-                             ('真实按键（英文）', 'keys'), ('粘贴', 'paste')):
-            ttk.Radiobutton(body, text=_label, value=_val,
-                            variable=self.input_method).pack(anchor='w')
-        ttk.Label(body,
-                  text='消息=免焦点直投（网页/微信都能进）\n'
-                       '逐字=普通程序｜粘贴=大段文本快',
-                  style='Hint.TLabel', justify='left').pack(anchor='w',
-                                                            pady=(6, 0))
-
-        # 右：选项
+        # 右：选项（主题在顶栏；Shift+回车已并入「消息」输入方式，不再是独立开关）。
         body = self._card(right, '选项', fill='x')
-        self.nl_shift = tk.BooleanVar(value=True)
-        ttk.Checkbutton(body, text='换行用 Shift+回车（聊天窗不发送）',
-                        variable=self.nl_shift).pack(anchor='w')
         self.pre_click = tk.BooleanVar(value=False)
-        ttk.Checkbutton(body, text='开打前点击目标一下（消息方式不需要）',
-                        variable=self.pre_click).pack(anchor='w', pady=(2, 0))
+        ttk.Checkbutton(body, text='开打前点击目标（消息/写代码不需要）',
+                        variable=self.pre_click).pack(anchor='w')
+        # 默认置顶：切页面仍保持最前；用户可在「选项」里随时取消勾选。
         self.topmost = tk.BooleanVar(value=True)
-        ttk.Checkbutton(body, text='窗口置顶（切页面也保持最上层）',
+        ttk.Checkbutton(body, text='窗口置顶（切页面仍保持最前）',
                         variable=self.topmost,
                         command=self._toggle_topmost).pack(anchor='w',
-                                                           pady=(2, 0))
-        # 主题：深色 / 浅色 即点即换
-        theme_row = tk.Frame(body, bg=C_CARD)
-        theme_row.pack(fill='x', pady=(8, 0))
-        ttk.Label(theme_row, text='主题', style='Card.TLabel').pack(side='left')
-        ttk.Radiobutton(theme_row, text='深色', value='dark',
-                        variable=self.theme,
-                        command=self._switch_theme).pack(side='left',
-                                                         padx=(10, 0))
-        ttk.Radiobutton(theme_row, text='浅色', value='light',
-                        variable=self.theme,
-                        command=self._switch_theme).pack(side='left',
-                                                         padx=(10, 0))
+                                                           pady=(1, 0))
 
-        # 底部：控制条 + 状态栏
-        ctrl = tk.Frame(self.root, bg=C_BG)
-        ctrl.pack(fill='x', padx=16, pady=(2, 4))
+        # 底部：统一控制栏（开始/停止/进度 + 状态），视觉上收成一块。
+        footer = tk.Frame(self.root, bg=C_CARD, padx=12, pady=8,
+                          highlightthickness=1, highlightbackground=C_CARD_BD)
+        footer.pack(fill='x', padx=16, pady=(0, 10))
+        ctrl = tk.Frame(footer, bg=C_CARD)
+        ctrl.pack(fill='x')
         self.start_btn = self._btn(ctrl, '开始 (F6)', self._toggle, primary=True)
         self.start_btn.pack(side='left')
         self._btn(ctrl, '停止 (Esc)', self._stop).pack(side='left', padx=8)
         self.bar = ttk.Progressbar(ctrl, mode='determinate')
         self.bar.pack(side='left', fill='x', expand=True, padx=(8, 0))
 
-        bot = tk.Frame(self.root, bg=C_BG)
-        bot.pack(fill='x', padx=16, pady=(0, 8))
-        self.status = ttk.Label(bot, text='请先选择文件', style='Muted.TLabel')
+        bot = tk.Frame(footer, bg=C_CARD)
+        bot.pack(fill='x', pady=(5, 0))
+        self.status = ttk.Label(bot, text='请先选择文件', style='Footer.TLabel')
         self.status.pack(side='left')
         ttk.Sizegrip(bot).pack(side='right')  # 右下角显式拖拽手柄，随时可拉伸窗口
 
-    # ---------- 文件 ----------
+    # ---------- 文件与内容 ----------
+    def _on_preview_modified(self, _event=None):
+        """内容框被用户编辑时刷新右侧信息（字符数 / Tab 数）。"""
+        if not self.preview.edit_modified():
+            return
+        self.preview.edit_modified(False)
+        self._refresh_content_info()
+
+    def _refresh_content_info(self):
+        try:
+            text = self.preview.get('1.0', 'end-1c')
+        except Exception:
+            return
+        parts = []
+        if text:
+            parts.append(f'{len(text)} 字符')
+        tabs = text.count('\t')
+        if tabs:
+            parts.append(f'{tabs} 个 Tab')
+            if self.input_method.get() == 'code':
+                parts.append('写代码将跳过')
+        if self.encoding and text:
+            parts.append(f'编码 {self.encoding}')
+        self.info_lbl.config(text=' · '.join(parts))
+
+    def _clear_content(self):
+        self.preview.delete('1.0', 'end')
+        self.preview.edit_modified(False)
+        self.full_path, self.text, self.encoding = '', '', ''
+        self.file_lbl.config(text='未选择文件 · 可直接粘贴或输入')
+        self.info_lbl.config(text='')
+        self.bar.config(maximum=1, value=0)
+        self._set_status('内容已清空，可重新选择文件或粘贴')
+
+    def _method_changed(self, *_args):
+        val = self.input_method.get()
+        self.method_hint.config(text=INPUT_METHOD_HINTS.get(val, ''))
+        self._refresh_content_info()
+
     def _pick_file(self):
         path = filedialog.askopenfilename(title='选择文件', filetypes=FILETYPES)
         if not path:
@@ -1621,9 +1782,10 @@ class App:
             return
         self.full_path, self.text, self.encoding = path, text, enc
         self.file_lbl.config(text=os.path.basename(path))
-        self.info_lbl.config(text=f'共 {len(text)} 字符 · 编码：{enc}')
         self.preview.delete('1.0', 'end')
         self.preview.insert('1.0', text)
+        self.preview.edit_modified(False)
+        self._refresh_content_info()
         self.bar.config(maximum=max(len(text), 1), value=0)
         self._set_status('已载入，可直接编辑内容框，按 F6 或点“开始”打字')
 
@@ -1635,8 +1797,11 @@ class App:
             return
         self.preview.insert('insert', s)
         self.preview.see('insert')
+        self.preview.edit_modified(False)
+        self._refresh_content_info()
         total = len(self.preview.get('1.0', 'end-1c'))
-        self._set_status(f'已粘贴 {len(s)} 字符（内容框共 {total} 字符），可开始打字')
+        extra = f'，含 {s.count(chr(9))} 个 Tab' if '\t' in s else ''
+        self._set_status(f'已粘贴 {len(s)} 字符{extra}（内容框共 {total} 字符），可开始打字')
 
     def _cps_from_scale(self, _v=None):
         """拖动速度滑条 → 同步到输入框。"""
@@ -1804,19 +1969,50 @@ class App:
             pass
 
     def _do_start(self, target: int = 0):
-        text = self.preview.get('1.0', 'end-1c')  # 以内容框当前内容为准
-        if not text:
+        raw_text = self.preview.get('1.0', 'end-1c')  # 以内容框当前内容为准
+        if not raw_text:
             self._set_status('内容为空：请选择文件或粘贴文本')
             return
+        method = self.input_method.get()
+        # 「写代码」= 消息直投 + 预先删掉所有 Tab。引擎只看到过滤后的文本，
+        # 进度总数、完成计数也都是过滤后的；原内容框不动。
+        if method == 'code':
+            text = _strip_code_tabs(raw_text)
+            filtered_tabs = len(raw_text) - len(text)
+            if not text:
+                self._set_status('写代码模式：内容只有 Tab，过滤后没有可输入的字符')
+                _log(f'写代码：内容全为 Tab，已过滤 {filtered_tabs} 个，未开打')
+                return
+        else:
+            text = raw_text
+            filtered_tabs = 0
+        target_mode = self.mode.get()
         instant = bool(self.hard.get())
         cps = max(1, int(self.cps.get()))
         jitter = 0.3 if (self.jitter.get() and not instant) else 0.0
+        # 写代码面向 IDE：PostMessage 很快，但 IDE 处理/自动缩进较慢。硬输入
+        # 无节制直灌会把消息堆在目标队列里，界面早已“完成”而 IDE 还在爬、
+        # 看起来像卡顿。代码模式把硬输入封顶到 500 字/秒（普通定时路线），
+        # 仍比默认 15 字/秒快 30 多倍，但目标能匀速消化、进度也真实。
+        code_hard_paced = method == 'code' and target_mode != 'demo' and instant
+        if code_hard_paced:
+            instant, cps, jitter = False, self.CODE_HARD_CPS, 0.0
         total = max(len(text), 1)
         self.bar.config(maximum=total, value=0)
-        if self.mode.get() == 'demo':
+        run_id = self._run_id + 1
+
+        if target_mode == 'demo':
             self.demo.delete('1.0', 'end')
             self._integrity_warn = False
-            sink = CallbackSink(on_char=lambda ch: self.q.put(('insert', ch)))
+            # 演示输出也走线程安全的小缓冲：每字只 append，由主线程整批 insert，
+            # 不再每字排队一次 Text.insert + see（那是硬输入时界面卡死的主因之一）。
+            demo_buf: list[str] = []
+            self._demo_buf = demo_buf
+
+            def _collect_demo(ch, _buf=demo_buf):
+                with self._demo_lock:
+                    _buf.append(ch)
+            sink = CallbackSink(on_char=_collect_demo)
         else:
             if not target:
                 target = self._capture_target()
@@ -1824,14 +2020,22 @@ class App:
                 # 焦点还在本程序：绝不往自己窗口里打，等用户点到目标输入框
                 self._wait_for_target()
                 return
-            method = self.input_method.get()
             if method == 'paste':
                 sink = PasteSink(target=target)
             elif method == 'msg':
-                sink = MsgKeySink(target=target, nl_shift=bool(self.nl_shift.get()))
+                # Shift+回车已集成到消息模式本身：选它就用 Shift+回车换行，
+                # 聊天窗不会误发送；不再有独立的「换行用 Shift+回车」开关。
+                sink = MsgKeySink(target=target, nl_shift=True)
+            elif method == 'code':
+                # 与消息同一条 PostMessage 路线；固定用普通回车（Shift+回车
+                # 在普通 Edit/部分 IDE 里会错位或变成“向下插入行”，不利于
+                # IDE 自动缩进）。drop_tabs 作为第二道保险，绝不发 Tab。
+                sink = MsgKeySink(target=target, nl_shift=False,
+                                  drop_tabs=True, line_breaks_as_chars=True)
             else:
+                # 逐字模拟 / 真实按键：普通回车换行（不再受已移除的全局开关影响）。
                 sink = OsKeySink(target=target, compat=(method == 'keys'),
-                                 nl_shift=bool(self.nl_shift.get()))
+                                 nl_shift=False)
             self._integrity_warn = False
             me = _integrity_of(None)
             other = _integrity_of_hwnd(target)
@@ -1843,23 +2047,43 @@ class App:
                 self._integrity_warn = True
                 _log(f'!!! 目标进程完整性级别更高（{other:#x} > 本程序 {me:#x}）：'
                      f'Windows 会拦截按键，请以管理员身份运行本程序')
-        self._active_sink = sink
+
         # 在主线程把勾选值读成普通 bool：_on_start 在打字线程运行，
         # tkinter 变量不能在别的线程读（会 RuntimeError: main thread is not in main loop）
+        prev_sink = self._active_sink
+        self._active_sink = sink
         self._pre_click_flag = bool(self.pre_click.get())
+        last_emit = [0.0]
+
+        def _on_worker_char(ch, i, t, _rid=run_id, _last=last_emit):
+            # 节流进度事件：硬输入 ~2000 字/秒，逐字入队会让主线程长时间排空队列。
+            # 每字只做一次单调时钟判断；最多每 40ms 投一个进度，末尾必投。
+            now = time.monotonic()
+            if i == t or now - _last[0] >= self.PROGRESS_INTERVAL:
+                _last[0] = now
+                self.q.put(('progress', (_rid, i, t)))
+
         try:
             self.engine.start(
                 text, sink, cps=cps, jitter=jitter, instant=instant,
                 on_start=self._on_start,
-                on_char=lambda ch, i, t: self.q.put(('progress', (i, t))),
-                on_done=lambda: self.q.put(('done', None)),
-                on_stop=lambda: self.q.put(('stopped', None)),
+                on_char=_on_worker_char,
+                on_done=lambda _rid=run_id, _sink=sink:
+                    self.q.put(('done', (_rid, _sink))),
+                on_stop=lambda _rid=run_id, _sink=sink:
+                    self.q.put(('stopped', (_rid, _sink))),
+                on_error=lambda msg, _rid=run_id, _sink=sink:
+                    self.q.put(('error', (_rid, _sink, msg))),
             )
         except RuntimeError:
-            self._set_status('引擎忙，请稍候再试')
+            self._active_sink = prev_sink
+            self._set_status('引擎还在收尾，请稍候再试')
             return
-        _log(f'开打 mode={self.mode.get()} method={self.input_method.get()} '
-             f'target={target:#x} cps={cps} instant={instant} chars={total}')
+        self._run_id = run_id
+        self._filtered_tabs = filtered_tabs
+        _log(f'开打 mode={target_mode} method={method} '
+             f'target={target:#x} cps={cps} instant={instant} chars={total} '
+             f'tabs_filtered={filtered_tabs} code_hard_paced={code_hard_paced}')
         if target:
             fc, fx, fy = _focus_ctrl(target)
             _log(f'  目标 {_window_info(target)}；焦点控件 {_window_info(fc)} '
@@ -1871,9 +2095,15 @@ class App:
                              '把 exe 复制到桌面运行，或以管理员身份运行')
         elif target:
             name = _window_title(target) or '目标窗口'
-            self._set_status(f'正在打字 → {name}（F6 暂停 / Esc 停止）')
+            verb = '正在写代码' if method == 'code' else '正在打字'
+            note = (f'（已过滤 {filtered_tabs} 个 Tab）'
+                    if method == 'code' and filtered_tabs else '')
+            self._set_status(f'{verb} → {name}{note}（F6 暂停 / Esc 停止）')
         else:
-            self._set_status('正在打字…（F6 暂停 / Esc 停止）')
+            verb = '正在写代码' if method == 'code' else '正在打字'
+            note = (f'（已过滤 {filtered_tabs} 个 Tab）'
+                    if method == 'code' and filtered_tabs else '')
+            self._set_status(f'{verb}{note}…（F6 暂停 / Esc 停止）')
 
     def _wait_for_target(self):
         """焦点还在本程序：等用户点到目标输入框再开打，绝不打到自己窗口里。"""
@@ -1905,52 +2135,92 @@ class App:
         self._set_status('已停止')
 
     # ---------- 事件轮询（所有 UI 更新都在主线程） ----------
+    def _flush_demo(self):
+        """把演示线程攒下的字符一次插进 Text 控件（每次最多 see 一次）。"""
+        with self._demo_lock:
+            if not self._demo_buf:
+                return
+            chunk = ''.join(self._demo_buf)
+            self._demo_buf.clear()
+        self.demo.insert('end', chunk)
+        self.demo.see('end')
+
+    def _apply_progress(self, payload):
+        rid, i, t = payload
+        # 只认当前这一轮；停止/完成后迟到的进度不覆盖状态栏。
+        if rid != self._run_id or self.state not in ('typing', 'paused'):
+            return
+        self.bar.config(value=i)
+        if self.state == 'paused':
+            return  # 暂停时只让进度条走到实际位置，状态栏保持“已暂停”
+        prefix = '⚠权限更高可能被拦截｜' if self._integrity_warn else ''
+        self._set_status(
+            f'{prefix}已输入 {i} / 共 {t} 字符（F6 暂停 / Esc 停止）')
+
     def _poll(self):
+        latest_progress = None
         try:
             while True:
-                kind, payload = self.q.get_nowait()
-                if kind == 'insert':
-                    self.demo.insert('end', payload)
-                    self.demo.see('end')
-                elif kind == 'progress':
-                    i, t = payload
-                    self.bar.config(value=i)
-                    prefix = '⚠权限更高可能被拦截｜' if self._integrity_warn else ''
-                    self._set_status(
-                        f'{prefix}已输入 {i} / 共 {t} 字符（F6 暂停 / Esc 停止）')
-                elif kind == 'done':
+                try:
+                    kind, payload = self.q.get_nowait()
+                except queue.Empty:
+                    break
+                if kind == 'progress':
+                    latest_progress = payload  # 合并：一轮只刷新进度条/状态栏一次
+                    continue
+                if latest_progress is not None:
+                    self._apply_progress(latest_progress)
+                    latest_progress = None
+
+                if kind == 'done':
+                    rid, sk = payload
+                    _log(f'完成：发送 {getattr(sk, "sent", 0)} 字，'
+                         f'失败 {getattr(sk, "failed", 0)} 字，'
+                         f'结束时前台 {_window_info(_GetForegroundWindow())}')
+                    if rid != self._run_id or self.state not in ('typing', 'paused'):
+                        continue  # 上一轮迟到的完成事件，不碰新一轮界面
                     self.state = 'idle'
                     self.start_btn.config(text='开始 (F6)')
-                    sk = getattr(self, '_active_sink', None)
-                    fin = getattr(sk, 'finish', None)
-                    if callable(fin):
-                        fin()  # PasteSink：吐尾批还原剪贴板；OsKeySink：还原键盘布局
+                    self.bar.config(value=self.bar.cget('maximum'))
                     msg = '打字完成 ✔'
+                    if self._filtered_tabs:
+                        msg += f'（已跳过 {self._filtered_tabs} 个 Tab）'
                     if self._integrity_warn:
                         msg += '（若目标没显示字：目标权限更高被 Windows 拦截，' \
                                '请以管理员身份运行本程序）'
                     self._set_status(msg)
-                    _log(f'完成：发送 {getattr(sk, "sent", 0)} 字，'
-                         f'失败 {getattr(sk, "failed", 0)} 字，'
-                         f'结束时前台 {_window_info(_GetForegroundWindow())}')
                 elif kind == 'stopped':
-                    if self.state != 'idle':
-                        self.state = 'idle'
-                        self.start_btn.config(text='开始 (F6)')
-                        self._set_status('已停止')
-                    sk = getattr(self, '_active_sink', None)
-                    ab = getattr(sk, 'abort', None)
-                    if callable(ab):
-                        ab()  # 不粘贴剩余内容 / 还原键盘布局
+                    rid, sk = payload
                     _log(f'停止：发送 {getattr(sk, "sent", 0)} 字，'
                          f'失败 {getattr(sk, "failed", 0)} 字')
+                    if rid != self._run_id or self.state not in ('typing', 'paused'):
+                        continue
+                    self.state = 'idle'
+                    self.start_btn.config(text='开始 (F6)')
+                    self._set_status('已停止')
+                elif kind == 'error':
+                    rid, sk, msg = payload
+                    _log(f'中断：{msg}；发送 {getattr(sk, "sent", 0)} 字，'
+                         f'失败 {getattr(sk, "failed", 0)} 字')
+                    if rid != self._run_id or self.state not in ('typing', 'paused'):
+                        continue
+                    self.state = 'idle'
+                    self.start_btn.config(text='开始 (F6)')
+                    self._set_status(f'⚠ 打字中断：{msg}（F6 可重新开始）')
                 elif kind == 'hotkey_toggle':
                     self._toggle()
                 elif kind == 'hotkey_stop':
                     self._stop()
-        except queue.Empty:
-            pass
-        self.root.after(50, self._poll)
+            if latest_progress is not None:
+                self._apply_progress(latest_progress)
+            self._flush_demo()
+        except Exception as exc:
+            _log(f'界面轮询异常：{type(exc).__name__}: {exc}')
+        finally:
+            try:
+                self.root.after(self.POLL_MS, self._poll)
+            except tk.TclError:
+                pass
 
     def _set_status(self, s: str):
         self.status.config(text=s)
@@ -2022,13 +2292,13 @@ def _fit_window(root: tk.Tk) -> None:
     try:
         root.update_idletasks()
         sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
-        w = max(740, root.winfo_reqwidth() + 16)
-        h = max(520, root.winfo_reqheight() + 16)
-        w = min(w, max(740, sw - 40))
-        h = min(h, max(520, sh - 80))
+        w = max(780, root.winfo_reqwidth() + 16)
+        h = max(560, root.winfo_reqheight() + 16)
+        w = min(w, max(780, sw - 60))
+        h = min(h, max(560, sh - 100))
         x, y = max(0, (sw - w) // 2), max(0, (sh - h) // 2 - 20)
         root.geometry(f'{w}x{h}+{x}+{y}')
-        root.minsize(min(720, w), min(480, h))
+        root.minsize(min(760, w), min(540, h))
     except Exception:
         pass
 
@@ -2048,8 +2318,9 @@ def main():
     dpi = _apply_dpi_scaling(root)
     _log(f'DPI：屏幕 {root.winfo_fpixels("1i"):.0f} dpi，窗口实际 {dpi} dpi（96=100% 缩放）')
     app = App(root)
+    # 与「窗口置顶」复选框默认值保持一致（恢复默认置顶）。
     try:
-        root.attributes('-topmost', True)  # 默认置顶，界面「窗口置顶」可取消
+        root.attributes('-topmost', bool(app.topmost.get()))
     except Exception:
         pass
     if low:
@@ -2149,7 +2420,66 @@ def _selftest():
         assert done.wait(timeout=10), '引擎超时未完成'
         assert ''.join(out) == sample, out
 
-    print('SELFTEST PASS（编码识别 / GBK文件 / docx / 引擎常速+硬输入）')
+    # 4) 写代码模式：只删 Tab，其余（包括空格、换行、中文、emoji）一字不改
+    raw = 'void f() {\n\tif (x) {\n\t\treturn; // 中文\t注释\n\t}\n}\n"a\tb"  keep-spaces '
+    filtered = _strip_code_tabs(raw)
+    assert '\t' not in filtered and filtered == raw.replace('\t', ''), repr(filtered)
+    assert filtered.count('\n') == raw.count('\n') and '  keep-spaces ' in filtered
+    # sink 第二道保险：直接 send('\t') 也必须完全忽略、不计 sent/failed
+    guard = MsgKeySink(target=0, drop_tabs=True)
+    guard.send('\t')
+    assert guard.sent == 0 and guard.failed == 0
+
+    # 5) 引擎生命周期：先完成 sink 收尾，再通知终态；异常不再让 UI 永久卡在打字中
+    class _ProbeSink:
+        def __init__(self, fail=False):
+            self.events = []
+            self.fail = fail
+            self.sent = 0
+            self.failed = 0
+
+        def send(self, ch):
+            if self.fail:
+                raise RuntimeError('模拟发送异常')
+            self.sent += 1
+            self.events.append(ch)
+
+        def finish(self):
+            self.events.append('<finish>')
+
+        def abort(self):
+            self.events.append('<abort>')
+
+    ps = _ProbeSink()
+    done = threading.Event()
+    TypingEngine().start('abc', ps, cps=120, jitter=0, on_done=done.set)
+    assert done.wait(timeout=5) and ps.events[-1] == '<finish>', ps.events
+    assert ps.events.count('<finish>') == 1 and '<abort>' not in ps.events
+
+    ps2 = _ProbeSink()
+    stopped = threading.Event()
+    eng2 = TypingEngine()
+    eng2.start('abcdefghijklmnopqrstuvwxyz', ps2, cps=20, jitter=0,
+               on_stop=stopped.set)
+    for _ in range(500):
+        if ps2.sent:
+            break
+        time.sleep(0.005)
+    eng2.stop()
+    assert stopped.wait(timeout=5), '停止后未收到终态'
+    assert ps2.events.count('<abort>') == 1 and '<finish>' not in ps2.events
+    assert ps2.sent < 26, ps2.sent
+
+    ps3 = _ProbeSink(fail=True)
+    failed = threading.Event()
+    errs = []
+    TypingEngine().start('abc', ps3, cps=120, jitter=0,
+                         on_error=lambda msg: (errs.append(msg), failed.set()))
+    assert failed.wait(timeout=5), '发送异常后未收到错误回调'
+    assert 'RuntimeError' in errs[0] and ps3.events == ['<abort>'], (errs, ps3.events)
+
+    print('SELFTEST PASS（编码识别 / GBK文件 / docx / 引擎常速+硬输入 / '
+          '写代码去Tab / 收尾与异常恢复）')
 
 
 # ============================================================
@@ -2234,7 +2564,7 @@ class _EditWindow:
 
 
 def _e2e() -> None:
-    """端到端：五种场景全过——逐字 Unicode / 真实按键 / 粘贴 / 跨进程 / 焦点夺回。"""
+    """端到端七场景：消息直投 / 写代码去 Tab / 逐字 / 真实按键 / 粘贴 / 跨进程 / 焦点夺回。"""
     import subprocess
     import sys
 
@@ -2256,11 +2586,11 @@ def _e2e() -> None:
         time.sleep(0.2)
         got = win1.text().replace('\r\n', '\n')
         if got != want and int(_GetForegroundWindow() or 0) != win1.hwnd:
-            print('  [1/6] 锁定目标窗口+焦点夺回：SKIP（前台被其他程序霸占，SendInput 测不了）')
+            print('  [1/7] 锁定目标窗口+焦点夺回：SKIP（前台被其他程序霸占，SendInput 测不了）')
         else:
             assert got == want, f'锁定模式内容不对：want={want!r} got={got!r}'
         assert win2.text() == '', f'字泄漏到了别的窗口：{win2.text()!r}'
-        print('  [1/6] 锁定目标窗口 + 焦点被抢自动夺回：PASS')
+        print('  [1/7] 锁定目标窗口 + 焦点被抢自动夺回：PASS')
 
         # 2) 不锁定模式（target=0）：打给按下那一刻的焦点窗口
         want2 = '不锁定模式XYZ789'
@@ -2273,10 +2603,10 @@ def _e2e() -> None:
         time.sleep(0.2)
         got2 = win2.text()
         if got2 != want2 and int(_GetForegroundWindow() or 0) != win2.hwnd:
-            print('  [2/6] 不锁定：SKIP（前台被其他程序霸占，SendInput 测不了）')
+            print('  [2/7] 不锁定：SKIP（前台被其他程序霸占，SendInput 测不了）')
         else:
             assert got2 == want2, f'无锁定模式内容不对：want={want2!r} got={got2!r}'
-        print('  [2/6] 不锁定（打给当前焦点窗口）：PASS')
+        print('  [2/7] 不锁定（打给当前焦点窗口）：PASS')
 
         # 4) 真实按键模式：ASCII 用扫描码真实按键，中文退回 Unicode
         #    （敲前把目标布局临时切到 en-US，避开输入法组字；敲完还原）
@@ -2294,10 +2624,10 @@ def _e2e() -> None:
         time.sleep(0.2)
         got4 = win1.text().replace('\r\n', '\n')
         if got4 != want4 and int(_GetForegroundWindow() or 0) != win1.hwnd:
-            print('  [4/6] 真实按键（扫描码）：SKIP（前台被其他程序霸占，SendInput 测不了）')
+            print('  [4/7] 真实按键（扫描码）：SKIP（前台被其他程序霸占，SendInput 测不了）')
         else:
             assert got4 == want4, f'真实按键模式内容不对：want={want4!r} got={got4!r}'
-        print('  [4/6] 真实按键（扫描码）：PASS')
+        print('  [4/7] 真实按键（扫描码）：PASS')
 
         # 5) 粘贴模式：剪贴板 + Ctrl+V 分批粘贴（任何输入框都能进）
         want5 = 'paste模式abc123，你好！\n第二行粘贴'
@@ -2313,10 +2643,10 @@ def _e2e() -> None:
         time.sleep(0.3)
         got5 = win2.text().replace('\r\n', '\n')
         if got5 != want5 and int(_GetForegroundWindow() or 0) != win2.hwnd:
-            print('  [5/6] 粘贴：SKIP（前台被其他程序霸占）')
+            print('  [5/7] 粘贴：SKIP（前台被其他程序霸占）')
         else:
             assert got5 == want5, f'粘贴模式内容不对：want={want5!r} got={got5!r}'
-        print('  [5/6] 粘贴（剪贴板+Ctrl+V）：PASS')
+        print('  [5/7] 粘贴（剪贴板+Ctrl+V）：PASS')
 
         # 6) 消息直投：WM_CHAR 直投窗口队列——打字时焦点故意在别的窗口上
         want6 = '消息直投abc123！\n第二行消息'
@@ -2332,7 +2662,33 @@ def _e2e() -> None:
         got6 = win1.text().replace('\r\n', '\n')
         assert got6 == want6, f'消息直投内容不对：want={want6!r} got={got6!r}'
         assert int(_GetForegroundWindow() or 0) != win1.hwnd, '消息直投抢了焦点'
-        print('  [6/6] 消息直投（免焦点后台输入）：PASS')
+        print('  [6/7] 消息直投（免焦点后台输入）：PASS')
+
+        # 7) 写代码模式：与消息同一路线，粘贴内容里的 Tab 必须一个都不输出
+        raw7 = ('void fun(char (*str)[20]) {\n'
+                '\tint i, j;\n'
+                '\tchar temp[20]; // 中文注释\t保留\n'
+                '\t\tif (x) {\n'
+                '\t\t\t"a\tb";\n'
+                '\t\t}\n'
+                '}\n'
+                '  keep two leading spaces')
+        want7 = _strip_code_tabs(raw7)
+        win1.clear()
+        _focus_window(win2.hwnd)   # 同样故意让焦点离开目标
+        time.sleep(0.3)
+        done7 = threading.Event()
+        sink7 = MsgKeySink(target=win1.hwnd, nl_shift=False, drop_tabs=True,
+                           line_breaks_as_chars=True)
+        TypingEngine().start(want7, sink7, cps=60, jitter=0, on_done=done7.set)
+        assert done7.wait(timeout=30), '写代码模式超时未完成'
+        time.sleep(0.2)
+        got7 = win1.text().replace('\r\n', '\n')
+        assert '\t' not in got7, f'写代码模式仍输出了 Tab：{got7!r}'
+        assert got7 == want7, f'写代码模式内容不对：want={want7!r} got={got7!r}'
+        assert sink7.sent == len(want7) and sink7.failed == 0, (sink7.sent, sink7.failed)
+        assert int(_GetForegroundWindow() or 0) != win1.hwnd, '写代码模式抢了焦点'
+        print('  [7/7] 写代码（消息直投、过滤全部 Tab）：PASS')
 
         # 3) 跨进程：打进【另一个进程】的真实窗口（等价于记事本/微信等外部程序）
         _base = os.path.dirname(os.path.abspath(__file__))
@@ -2369,19 +2725,20 @@ def _e2e() -> None:
                           encoding='utf-8', newline='') as f:
                     got3 = f.read().replace('\r\n', '\n')
                 if got3 != want3 and int(_GetForegroundWindow() or 0) != hwnd3:
-                    print('  [3/6] 跨进程：SKIP（前台被其他程序霸占，SendInput 测不了）')
+                    print('  [3/7] 跨进程：SKIP（前台被其他程序霸占，SendInput 测不了）')
                 else:
                     assert got3 == want3, f'跨进程内容不对：want={want3!r} got={got3!r}'
-                print('  [3/6] 跨进程（另一进程的窗口）：PASS')
+                print('  [3/7] 跨进程（另一进程的窗口）：PASS')
             finally:
                 proc.kill()
                 _rmtree(work)
         else:
-            print('  [3/6] 跨进程：跳过（找不到 _target_app.py）')
+            print('  [3/7] 跨进程：跳过（找不到 _target_app.py）')
     finally:
         win1.close()
         win2.close()
-    print('E2E PASS（消息直投 / 逐字Unicode / 真实按键 / 粘贴 / 焦点夺回 / 无锁定 / 跨进程）')
+    print('E2E PASS（消息直投 / 写代码去Tab / 逐字Unicode / 真实按键 / 粘贴 / '
+          '焦点夺回 / 无锁定 / 跨进程）')
 
 
 if __name__ == '__main__':
